@@ -4,7 +4,7 @@
 
 ;; Author: xtang
 ;; URL: https://github.com/xtang/rexel-sidebar
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "28.1") (ghostel "0.69.0") (rexel "0.8.0"))
 ;; Keywords: terminals, tools, convenience
 ;; SPDX-License-Identifier: GPL-3.0-or-later

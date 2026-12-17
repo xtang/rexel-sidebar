@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-17
+
 ### Added
 - `rexel-sidebar-peek` (`SPC`) to display the block at point in the main
   window without leaving `*Rex*`.
