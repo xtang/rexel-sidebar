@@ -18,8 +18,10 @@
   `(let ((rexel-sidebar--hosts nil)
          (rexel-sidebar--data (make-hash-table :test #'equal))
          (rexel-sidebar--conn-state (make-hash-table :test #'equal))
+         (rexel-sidebar--conn-errors (make-hash-table :test #'equal))
          (rexel-sidebar--collapsed (make-hash-table :test #'equal))
          (rexel-sidebar--active-block nil)
+         (rexel-sidebar--attention-run nil)
          (rexel-sidebar--render-timer nil)
          (rexel-sidebar-icon-function nil)
          (rexel-sidebar-block-label-function nil)
@@ -28,6 +30,7 @@
          (rexel-sidebar-disconnect-on-kill nil)
          (rexel-event-functions nil)
          (rexel-connection-functions nil)
+         (ghostel-program-status-functions nil)
          (window-selection-change-functions nil))
      (unwind-protect
          (progn ,@body)
@@ -596,7 +599,299 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
                         window-selection-change-functions))
       (should (zerop (hash-table-count rexel-sidebar--data)))
       (should (zerop (hash-table-count rexel-sidebar--conn-state)))
+      (should (zerop (hash-table-count rexel-sidebar--conn-errors)))
+      (should-not rexel-sidebar--attention-run)
       (should-not rexel-sidebar--render-timer))))
+
+(ert-deftest rexel-sidebar-test-connection-error-display-and-tooltip ()
+  "Failed connects render an inline error and expose full text in `help-echo'."
+  (rexel-sidebar-test--with-clean-state
+    (let ((rexel-sidebar--hosts '("dead"))
+          (connected nil))
+      (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+        (rexel-sidebar-mode))
+      (cl-letf (((symbol-function 'rexel-connected-hosts)
+                 (lambda () (and connected '("dead"))))
+                ((symbol-function 'rexel-connect)
+                 (lambda (&rest _) (error "Connection refused\ndetails here"))))
+        (rexel-sidebar--connect-host "dead")
+        (rexel-sidebar--render)
+        (with-current-buffer rexel-sidebar-buffer-name
+          (let* ((txt (buffer-string))
+                 (err-pos (string-search "error: Connection refused" txt))
+                 (btn (button-at (point-min))))
+            (should err-pos)
+            (should (eq (get-text-property (1+ err-pos) 'face)
+                        'rexel-sidebar-error-face))
+            (should (string-search "details here"
+                                   (button-get btn 'help-echo)))))
+        ;; Connecting clears the stored error.
+        (setq connected t)
+        (cl-letf (((symbol-function 'rexel-sidebar--fetch-host) #'ignore))
+          (rexel-sidebar--on-connection "dead" 'connected))
+        (should-not (gethash "dead" rexel-sidebar--conn-errors))))))
+
+(ert-deftest rexel-sidebar-test-quiet-display-preserve-size-and-tooltips ()
+  "Mode disables wrapping/line-numbers, preserves side size and adds tooltips."
+  (rexel-sidebar-test--with-clean-state
+    (let ((rexel-sidebar--hosts '(nil))
+          (display-actions nil))
+      (let ((data (rexel-sidebar--server-data nil)))
+        (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+        (puthash "sid-1"
+                 (rexel-sidebar-test--make-view "work" '(("blk-1" "shell")))
+                 (rexel-sidebar--server-views data))
+        (puthash "blk-1" '((home . "/Users/me")
+                           (foreground . ((name . "claude")
+                                          (cwd . "/Users/me/proj"))))
+                 (rexel-sidebar--server-processes data))
+        (puthash "blk-1" '(("" :state blocked :kind input :app "claude"
+                            :message "Approve bash"))
+                 (rexel-sidebar--server-statuses data)))
+      (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
+                ((symbol-function 'rexel-block-buffer) (lambda (_b) nil))
+                ((symbol-function 'ghostel-status-label) (lambda (_) " [!]"))
+                ((symbol-function 'pop-to-buffer)
+                 (lambda (_buf action) (push action display-actions))))
+        (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+          (rexel-sidebar-mode)
+          (should-not cursor-in-non-selected-windows)
+          (should truncate-lines)
+          (should-not (bound-and-true-p display-line-numbers-mode))
+          (should-not (bound-and-true-p visual-line-mode))
+          (rexel-sidebar--render)
+          (goto-char (point-min))
+          (should (string-search "Host: local"
+                                 (get-text-property (point) 'help-echo)))
+          (rexel-sidebar-next)
+          (should (string-search "Session: work"
+                                 (get-text-property (point) 'help-echo)))
+          (rexel-sidebar-next)
+          (let ((echo (get-text-property (point) 'help-echo)))
+            (should (string-search "claude in ~/proj" echo))
+            (should (string-search "Directory: ~/proj" echo))
+            (should (string-search "Approve bash" echo)))
+          (let ((rexel-sidebar-side 'left))
+            (rexel-sidebar--display (current-buffer)))
+          (let ((rexel-sidebar-side 'bottom))
+            (rexel-sidebar--display (current-buffer)))
+          (should (equal (alist-get 'preserve-size (cdr (nth 1 display-actions)))
+                         '(t . nil)))
+          (should (equal (alist-get 'preserve-size (cdr (nth 0 display-actions)))
+                         '(nil . t))))))))
+
+(ert-deftest rexel-sidebar-test-multi-window-render-and-active-follow ()
+  "Rendering preserves point per window and follows active block when unfocused."
+  (rexel-sidebar-test--with-clean-state
+    (let ((rexel-sidebar--hosts '(nil))
+          (other (generate-new-buffer " *other-main*")))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (let ((data (rexel-sidebar--server-data nil)))
+              (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "s1")))
+              (puthash "sid-1"
+                       (rexel-sidebar-test--make-view
+                        "s1" '(("blk-1" "one") ("blk-2" "two")))
+                       (rexel-sidebar--server-views data)))
+            (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                      ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
+                      ((symbol-function 'rexel-block-buffer) (lambda (_b) nil)))
+              (let* ((buf (get-buffer-create rexel-sidebar-buffer-name))
+                     (win1 (selected-window))
+                     (win2 (split-window-below)))
+                (with-current-buffer buf
+                  (rexel-sidebar-mode)
+                  (rexel-sidebar--render))
+                (set-window-buffer win1 buf)
+                (set-window-buffer win2 buf)
+                (with-current-buffer buf
+                  (set-window-point win1 (rexel-sidebar--find-block-pos "blk-1"))
+                  (set-window-point win2 (rexel-sidebar--find-block-pos "blk-2")))
+                (select-window win1)
+                ;; Insert a new session above so line positions shift.
+                (let ((data (rexel-sidebar--server-data nil)))
+                  (setf (rexel-sidebar--server-sessions data)
+                        '(("sid-0" . "zero") ("sid-1" . "s1")))
+                  (puthash "sid-0"
+                           (rexel-sidebar-test--make-view "zero" '(("blk-0" "z")))
+                           (rexel-sidebar--server-views data)))
+                (rexel-sidebar--render)
+                (with-current-buffer buf
+                  (should (equal (plist-get (get-text-property (window-point win1)
+                                                               'rexel-sidebar-item)
+                                            :bid)
+                                 "blk-1"))
+                  (should (equal (plist-get (get-text-property (window-point win2)
+                                                               'rexel-sidebar-item)
+                                            :bid)
+                                 "blk-2")))
+                ;; When focus leaves the sidebar and active block changes,
+                ;; the unselected sidebar window follows the active block.
+                (set-window-buffer win2 other)
+                (select-window win2)
+                (setq rexel-sidebar--active-block "blk-2")
+                (rexel-sidebar--render)
+                (with-current-buffer buf
+                  (should (equal (plist-get (get-text-property (window-point win1)
+                                                               'rexel-sidebar-item)
+                                            :bid)
+                                 "blk-2"))))))
+        (kill-buffer other)))))
+
+(ert-deftest rexel-sidebar-test-peek-split-toggle-focus-and-help ()
+  "Peek, split, toggle-focus and help behave as documented."
+  (rexel-sidebar-test--with-clean-state
+    (let ((rexel-sidebar--hosts '(nil))
+          (live-buf (generate-new-buffer " *rex-live*"))
+          (other-buf (generate-new-buffer " *work*"))
+          (displayed nil)
+          (shown nil))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (let ((data (rexel-sidebar--server-data nil)))
+              (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "s")))
+              (puthash "sid-1"
+                       (rexel-sidebar-test--make-view "s" '(("blk-1" "sh")))
+                       (rexel-sidebar--server-views data))
+              (puthash "blk-1" t (rexel-sidebar--server-bells data)))
+            (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                      ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
+                      ((symbol-function 'rexel-block-buffer)
+                       (lambda (_b) live-buf))
+                      ((symbol-function 'rexel-host) (lambda (_b) nil))
+                      ((symbol-function 'display-buffer)
+                       (lambda (buf action)
+                         (setq displayed (list buf action))
+                         (selected-window)))
+                      ((symbol-function 'rexel-show-block)
+                       (lambda (host sid bid action)
+                         (setq shown (list host sid bid action)))))
+              (let* ((main-win (selected-window))
+                     (side-win (split-window-below))
+                     (buf (get-buffer-create rexel-sidebar-buffer-name)))
+                (set-window-buffer main-win other-buf)
+                (set-window-buffer side-win buf)
+                (select-window side-win)
+                (rexel-sidebar-mode)
+                (rexel-sidebar--render)
+                (goto-char (rexel-sidebar--find-block-pos "blk-1"))
+                ;; Peek live block stays in sidebar and clears bell.
+                (rexel-sidebar-peek)
+                (should (eq (selected-window) side-win))
+                (should (equal displayed
+                               (list live-buf rexel-sidebar-block-display-action)))
+                (should-not (gethash "blk-1" (rexel-sidebar--server-bells
+                                              (gethash nil rexel-sidebar--data))))
+                ;; Split delegates to `rexel-show-block' with split display action.
+                (rexel-sidebar-split)
+                (should (equal shown
+                               (list nil "sid-1" "blk-1"
+                                     (cons #'rexel-sidebar--display-in-split nil))))
+                ;; Toggle focus switches from sidebar to main window.
+                (rexel-sidebar-toggle-focus)
+                (should (eq (selected-window) main-win))
+                ;; Help lists sidebar bindings dynamically.
+                (select-window side-win)
+                (rexel-sidebar-help)
+                (with-current-buffer "*Help*"
+                  (let ((txt (buffer-string)))
+                    (should (string-search "SPC" txt))
+                    (should (string-search "s" txt))
+                    (should (string-search "?" txt))
+                    (should (string-search "!" txt)))))))
+        (kill-buffer live-buf)
+        (kill-buffer other-buf)))))
+
+(ert-deftest rexel-sidebar-test-attention-seen-done-age-and-return ()
+  "Attention tracks unread `done', sorts oldest first and returns to origin."
+  (rexel-sidebar-test--with-clean-state
+    (let ((rexel-sidebar--hosts '(nil))
+          (origin (generate-new-buffer " *origin-code*"))
+          (shown nil)
+          (msgs nil))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (switch-to-buffer origin)
+            (let ((data (rexel-sidebar--server-data nil)))
+              (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+              (puthash "sid-1"
+                       (rexel-sidebar-test--make-view
+                        "work" '(("blk-new" "newer") ("blk-old" "older")))
+                       (rexel-sidebar--server-views data))
+              (puthash "blk-new" '(("" :state done))
+                       (rexel-sidebar--server-statuses data))
+              (puthash "blk-old" '(("" :state done))
+                       (rexel-sidebar--server-statuses data))
+              ;; Older waiting timestamp must be visited before newer.
+              (puthash "blk-new" '(done . 200.0)
+                       (rexel-sidebar--server-status-times data))
+              (puthash "blk-old" '(done . 100.0)
+                       (rexel-sidebar--server-status-times data)))
+            (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                      ((symbol-function 'rexel-block-buffer) (lambda (_b) nil))
+                      ((symbol-function 'rexel-block-id) (lambda (&optional _b) nil))
+                      ((symbol-function 'rexel-show-block)
+                       (lambda (host sid bid _action)
+                         (setq shown (list host sid bid)
+                               rexel-sidebar--active-block bid)))
+                      ((symbol-function 'message)
+                       (lambda (fmt &rest args)
+                         (push (apply #'format fmt args) msgs))))
+              ;; 1. Visits oldest unread `done' first and marks it seen.
+              (rexel-sidebar-next-attention)
+              (should (equal shown '(nil "sid-1" "blk-old")))
+              (should (string-search "older: done (1 more waiting)" (car msgs)))
+              (should (rexel-sidebar--block-done-seen-p nil "blk-old"))
+              ;; 2. Visits newer unread `done' and marks it seen.
+              (rexel-sidebar-next-attention)
+              (should (equal shown '(nil "sid-1" "blk-new")))
+              (should (string-search "newer: done" (car msgs)))
+              (should-not (rexel-sidebar--attention-blocks))
+              ;; 3. Next call offers to return to origin.
+              (rexel-sidebar-next-attention)
+              (should (string-search "returns to  *origin-code*" (car msgs)))
+              ;; 4. Following call restores origin and ends the run.
+              (rexel-sidebar-next-attention)
+              (should (string-search "Returned to  *origin-code*" (car msgs)))
+              (should-not rexel-sidebar--attention-run)
+              ;; 5. With no active run and no waiting blocks, signal user-error.
+              (should-error (rexel-sidebar-next-attention) :type 'user-error)
+              ;; 6. Leaving `done' and re-entering makes it unread again.
+              (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+                (rexel-sidebar-mode))
+              (rexel-sidebar--on-server-event
+               "block_event"
+               '((creator_name . "com.superlogical.terminal")
+                 (name . "program_status_changed")
+                 (block_id . "blk-old")
+                 (payload . ((record . ((id . "") (state . "running"))))))
+               "sid-1" nil)
+              (should-not (rexel-sidebar--block-done-seen-p nil "blk-old"))
+              (rexel-sidebar--on-server-event
+               "block_event"
+               '((creator_name . "com.superlogical.terminal")
+                 (name . "program_status_changed")
+                 (block_id . "blk-old")
+                 (payload . ((record . ((id . "") (state . "done"))))))
+               "sid-1" nil)
+              (should (equal (rexel-sidebar--attention-blocks)
+                             '((nil "sid-1" "blk-old"))))))
+        (kill-buffer origin)))))
+
+(ert-deftest rexel-sidebar-test-unload-function ()
+  "`rexel-sidebar-unload-function' kills `*Rex*' and cleans up hooks."
+  (rexel-sidebar-test--with-clean-state
+    (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+      (rexel-sidebar-mode))
+    (should-not (rexel-sidebar-unload-function))
+    (should-not (get-buffer rexel-sidebar-buffer-name))
+    (should-not (memq #'rexel-sidebar--on-server-event rexel-event-functions))
+    (should-not (memq #'rexel-sidebar--on-program-status
+                      ghostel-program-status-functions))))
 
 (provide 'rexel-sidebar-test)
 

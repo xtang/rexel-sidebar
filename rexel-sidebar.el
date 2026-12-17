@@ -97,8 +97,9 @@ Otherwise, a `display-buffer' action `(FUNCTIONS . ALIST)'."
   :group 'rexel-sidebar)
 
 (defcustom rexel-sidebar-block-display-action
-  '(display-buffer-use-some-window (inhibit-same-window . t))
-  "`display-buffer' action used when opening a block from the sidebar."
+  '(rexel-sidebar--display-in-main-window)
+  "`display-buffer' action used when opening a block from the sidebar.
+By default, displays the block in the most recently used non-side window."
   :type 'sexp
   :group 'rexel-sidebar)
 
@@ -198,6 +199,11 @@ the default title or foreground process description is used."
   "Face for unread bell indicators on block rows."
   :group 'rexel-sidebar)
 
+(defface rexel-sidebar-error-face
+  '((t :inherit error))
+  "Face for inline host connection error indicators."
+  :group 'rexel-sidebar)
+
 
 ;;; State
 
@@ -208,12 +214,17 @@ SESSIONS is an alist of (SID . LABEL) for all sessions on the server.
 VIEWS maps session IDs to their latest `session.view' alists.
 PROCESSES maps block IDs to their latest `terminal.process' reports.
 STATUSES maps detached block IDs to lists of `(ID . PLIST)' entries.
-BELLS maps block IDs with unread bell events to t."
+BELLS maps block IDs with unread bell events to t.
+SEEN-DONE maps block IDs whose `done' status has been viewed to t.
+STATUS-TIMES maps block IDs to `(STATE . FLOAT-TIME)' of their current
+attention state."
   (sessions nil)
   (views (make-hash-table :test #'equal))
   (processes (make-hash-table :test #'equal))
   (statuses (make-hash-table :test #'equal))
-  (bells (make-hash-table :test #'equal)))
+  (bells (make-hash-table :test #'equal))
+  (seen-done (make-hash-table :test #'equal))
+  (status-times (make-hash-table :test #'equal)))
 
 (defconst rexel-sidebar--terminal-creator "com.superlogical.terminal"
   "Creator name of Rex terminal blocks.")
@@ -230,11 +241,18 @@ BELLS maps block IDs with unread bell events to t."
 (defvar rexel-sidebar--conn-state (make-hash-table :test #'equal)
   "Map from host label to transient state (`connecting' or `lost').")
 
+(defvar rexel-sidebar--conn-errors (make-hash-table :test #'equal)
+  "Map from host label to its most recent connection error message.")
+
 (defvar rexel-sidebar--collapsed (make-hash-table :test #'equal)
   "Set of collapsed host and session keys.")
 
 (defvar rexel-sidebar--active-block nil
   "Block ID of the most recently focused Rex block buffer, or nil.")
+
+(defvar rexel-sidebar--attention-run nil
+  "Active attention triage run plist, or nil.
+Keys are `:windows', `:buffer', `:visited' and `:offered'.")
 
 (defvar rexel-sidebar--render-timer nil
   "Debounced timer for re-rendering the sidebar buffer.")
@@ -343,9 +361,237 @@ BELLS maps block IDs with unread bell events to t."
     (_ nil)))
 
 (defun rexel-sidebar--clear-bell (host bid)
-  "Clear any unread bell flag for block BID on HOST."
+  "Clear any unread bell flag for block BID on HOST.
+Return non-nil if a bell flag was cleared."
+  (when-let* ((data (gethash host rexel-sidebar--data))
+              (bells (rexel-sidebar--server-bells data))
+              ((gethash bid bells)))
+    (remhash bid bells)
+    t))
+
+(defun rexel-sidebar--block-has-state-p (host bid state)
+  "Return non-nil if block BID on HOST has a program status in STATE."
+  (seq-some (lambda (entry) (eq (plist-get (cdr entry) :state) state))
+            (rexel-sidebar--block-statuses host bid)))
+
+(defun rexel-sidebar--block-done-seen-p (host bid)
+  "Return non-nil if block BID on HOST has had its `done' status viewed."
   (when-let* ((data (gethash host rexel-sidebar--data)))
-    (remhash bid (rexel-sidebar--server-bells data))))
+    (gethash bid (rexel-sidebar--server-seen-done data))))
+
+(defun rexel-sidebar--block-focused-p (host bid)
+  "Return non-nil if block BID on HOST is currently focused by the user."
+  (and (equal bid rexel-sidebar--active-block)
+       (if-let* ((buf (rexel-sidebar--block-buffer host bid)))
+           (and (eq (window-buffer (selected-window)) buf)
+                (not (null (frame-focus-state))))
+         t)))
+
+(defun rexel-sidebar--attention-state (host bid)
+  "Return the highest-urgency attention symbol for block BID on HOST, or nil.
+Returns one of `blocked', `error', `done' (only while unread), or `bell'."
+  (let* ((recs (rexel-sidebar--block-statuses host bid))
+         (states (mapcar (lambda (entry) (plist-get (cdr entry) :state)) recs))
+         (done-seen (rexel-sidebar--block-done-seen-p host bid))
+         (data (gethash host rexel-sidebar--data))
+         (bell (and data (gethash bid (rexel-sidebar--server-bells data)))))
+    (or (cl-loop for state in rexel-sidebar--attention-urgency
+                 when (and (memq state states)
+                           (not (and (eq state 'done) done-seen)))
+                 return state)
+        (and bell 'bell))))
+
+(defun rexel-sidebar--sync-status-time (host bid)
+  "Keep the waiting timestamp for block BID on HOST in sync with its state."
+  (when-let* ((data (gethash host rexel-sidebar--data)))
+    (let* ((times (rexel-sidebar--server-status-times data))
+           (state (rexel-sidebar--attention-state host bid))
+           (cur (gethash bid times)))
+      (cond
+       ((null state)
+        (remhash bid times))
+       ((not (eq (car cur) state))
+        (puthash bid (cons state (float-time)) times))))))
+
+(defun rexel-sidebar--note-status-change (host bid &optional new-state)
+  "Update unread `done' and timestamp tracking for block BID on HOST.
+Optional NEW-STATE is the state of a newly updated status record."
+  (when-let* ((data (gethash host rexel-sidebar--data)))
+    (let ((seen-done (rexel-sidebar--server-seen-done data)))
+      (cond
+       ((not (rexel-sidebar--block-has-state-p host bid 'done))
+        (remhash bid seen-done))
+       ((eq new-state 'done)
+        (if (rexel-sidebar--block-focused-p host bid)
+            (puthash bid t seen-done)
+          (remhash bid seen-done)))))
+    (rexel-sidebar--sync-status-time host bid)))
+
+(defun rexel-sidebar--mark-viewed (host bid)
+  "Mark block BID on HOST as viewed, clearing unread bell and `done' state.
+Return non-nil if any unread indicator was cleared."
+  (let ((changed (rexel-sidebar--clear-bell host bid)))
+    (when-let* ((data (gethash host rexel-sidebar--data)))
+      (when (and (rexel-sidebar--block-has-state-p host bid 'done)
+                 (not (gethash bid (rexel-sidebar--server-seen-done data))))
+        (puthash bid t (rexel-sidebar--server-seen-done data))
+        (setq changed t))
+      (rexel-sidebar--sync-status-time host bid))
+    changed))
+
+(defun rexel-sidebar--one-line (text)
+  "Return the first non-empty line of TEXT, trimmed."
+  (or (seq-find (lambda (line) (not (string-empty-p line)))
+                (mapcar #'string-trim (split-string (or text "") "\n")))
+      ""))
+
+(defun rexel-sidebar--main-window ()
+  "Return the most recently used non-side window outside the sidebar."
+  (let* ((sidebar-buf (get-buffer rexel-sidebar-buffer-name))
+         (usable (lambda (win)
+                   (and (not (window-parameter win 'window-side))
+                        (not (eq (window-buffer win) sidebar-buf)))))
+         (candidates (seq-filter usable (window-list nil 'nomini))))
+    (or (car (sort candidates
+                   (lambda (a b) (> (window-use-time a) (window-use-time b)))))
+        (window-main-window))))
+
+(defun rexel-sidebar--display-in-main-window (buffer alist)
+  "Display BUFFER in the most recently used non-side window with ALIST.
+Intended as a `display-buffer' action function."
+  (when-let* ((win (rexel-sidebar--main-window))
+              ((window-live-p win)))
+    (window--display-buffer buffer win 'reuse alist)))
+
+(defun rexel-sidebar--display-in-split (buffer alist)
+  "Display BUFFER in a new split beside the main window with ALIST.
+Intended as a `display-buffer' action function."
+  (when-let* ((main (rexel-sidebar--main-window))
+              ((window-live-p main)))
+    (let ((win (or (ignore-errors (split-window main nil 'right))
+                   (ignore-errors (split-window-sensibly main))
+                   main)))
+      (window--display-buffer buffer win (if (eq win main) 'reuse 'window)
+                              alist))))
+
+(defun rexel-sidebar--peek-display-action (sidebar-win)
+  "Return a `display-buffer' action that keeps focus on SIDEBAR-WIN."
+  (cons (lambda (buffer alist)
+          (let ((win (or (rexel-sidebar--display-in-main-window buffer alist)
+                         (display-buffer-use-some-window
+                          buffer (cons '(inhibit-same-window . t) alist)))))
+            (when (window-live-p sidebar-win)
+              (run-at-time 0 nil
+                           (lambda ()
+                             (when (window-live-p sidebar-win)
+                               (select-window sidebar-win)))))
+            win))
+        nil))
+
+(defun rexel-sidebar--find-block-record (host sid bid)
+  "Return `(BLOCK . LAYER)' for BID in session SID on HOST, or nil."
+  (when-let* ((data (gethash host rexel-sidebar--data))
+              (view (gethash sid (rexel-sidebar--server-views data))))
+    (catch 'found
+      (seq-doseq (tab (alist-get 'windows view))
+        (dolist (entry (rexel-sidebar--tab-terminal-blocks tab))
+          (when (equal (alist-get 'block_id (car entry)) bid)
+            (throw 'found entry))))
+      nil)))
+
+(defun rexel-sidebar--block-summary (host sid bid)
+  "Return a concise display label for block BID in session SID on HOST."
+  (let* ((live (rexel-sidebar--block-buffer host bid))
+         (data (gethash host rexel-sidebar--data))
+         (proc (and data (gethash bid (rexel-sidebar--server-processes data))))
+         (block (car (rexel-sidebar--find-block-record host sid bid))))
+    (substring-no-properties
+     (if block
+         (rexel-sidebar--block-label block proc live)
+       (or (and live (buffer-name live)) bid)))))
+
+(defun rexel-sidebar--status-detail (recs)
+  "Return a human-readable summary of program status records RECS, or nil."
+  (when recs
+    (mapconcat
+     (lambda (entry)
+       (let* ((plist (cdr entry))
+              (state (plist-get plist :state))
+              (app (plist-get plist :app))
+              (kind (plist-get plist :kind))
+              (msg (plist-get plist :message)))
+         (string-join
+          (delq nil
+                (list (and app (not (string-empty-p app)) app)
+                      (and state (symbol-name state))
+                      (and kind (format "(%s)" kind))
+                      (and msg (not (string-empty-p msg))
+                           (concat "— " msg))))
+          " ")))
+     recs
+     "; ")))
+
+(defun rexel-sidebar--host-tooltip (host ready conn-state err)
+  "Return `help-echo' tooltip string for HOST.
+READY indicates an open connection, CONN-STATE any transient state,
+and ERR the last connection error string."
+  (string-join
+   (delq nil
+         (list (format "Host: %s (%s)"
+                       (or host "local")
+                       (cond (ready "connected")
+                             ((eq conn-state 'lost) "reconnecting")
+                             ((eq conn-state 'connecting) "connecting")
+                             (t "disconnected")))
+               (when err (format "Error: %s" err))
+               (if ready
+                   "RET/TAB: fold · N: new session · D: disconnect"
+                 "RET: connect · N: new session")))
+   "\n"))
+
+(defun rexel-sidebar--session-tooltip (host sid label attached recs)
+  "Return `help-echo' tooltip string for session SID (LABEL) on HOST.
+ATTACHED indicates whether Emacs is attached, and RECS holds rolled-up
+program status records."
+  (let* ((data (gethash host rexel-sidebar--data))
+         (view (and data (gethash sid (rexel-sidebar--server-views data))))
+         (count (and view (length (rexel-sidebar--view-terminal-block-ids view))))
+         (detail (rexel-sidebar--status-detail recs)))
+    (string-join
+     (delq nil
+           (list (format "Session: %s on %s (%s%s)"
+                         label (or host "local")
+                         (if attached "attached" "detached")
+                         (if count (format ", %d block%s" count
+                                           (if (= count 1) "" "s"))
+                           ""))
+                 (when detail (format "Status: %s" detail))
+                 "RET/TAB: fold · a: attach · =: sync layout · c: new tab"))
+     "\n")))
+
+(defun rexel-sidebar--block-tooltip (host block proc live recs bell note)
+  "Return `help-echo' tooltip string for BLOCK on HOST.
+PROC is its process report, LIVE its buffer if attached, RECS its
+program status records, BELL its unread bell flag, and NOTE its layer
+annotation."
+  (let* ((label (substring-no-properties
+                 (rexel-sidebar--block-label block proc live)))
+         (fg (alist-get 'foreground proc))
+         (cwd (alist-get 'cwd fg))
+         (detail (rexel-sidebar--status-detail recs)))
+    (string-join
+     (delq nil
+           (list (concat label note)
+                 (format "Host: %s (%s)" (or host "local")
+                         (if live "attached" "detached"))
+                 (when cwd
+                   (format "Directory: %s"
+                           (rexel-sidebar--home-relative
+                            cwd (alist-get 'home proc))))
+                 (when detail (format "Status: %s" detail))
+                 (when bell "Unread bell")
+                 "RET: open · SPC: peek · s: split · m: move tab · x: close"))
+     "\n")))
 
 
 ;;; Server queries
@@ -392,6 +638,7 @@ BELLS maps block IDs with unread bell events to t."
                              (mapcar #'rexel-status-entry
                                      (alist-get 'records res))
                              (rexel-sidebar--server-statuses data))
+                    (rexel-sidebar--note-status-change host bid)
                     (rexel-sidebar--schedule-render))))))))))))
 
 (defun rexel-sidebar--fetch-host (host)
@@ -422,16 +669,20 @@ BELLS maps block IDs with unread bell events to t."
 Call optional CALLBACK without arguments once the connection is open."
   (if (rexel-sidebar--connected-p host)
       (progn
+        (remhash host rexel-sidebar--conn-errors)
         (rexel-sidebar--fetch-host host)
         (when callback (funcall callback)))
+    (remhash host rexel-sidebar--conn-errors)
     (puthash host 'connecting rexel-sidebar--conn-state)
     (rexel-sidebar--schedule-render)
     (condition-case err
         (rexel-connect host callback)
       (error
-       (remhash host rexel-sidebar--conn-state)
-       (message "rexel-sidebar: %s" (error-message-string err))
-       (rexel-sidebar--schedule-render)))))
+       (let ((msg (error-message-string err)))
+         (remhash host rexel-sidebar--conn-state)
+         (puthash host msg rexel-sidebar--conn-errors)
+         (message "rexel-sidebar: %s" msg)
+         (rexel-sidebar--schedule-render))))))
 
 (defun rexel-sidebar--revert (&optional _ignore-auto _noconfirm)
   "Refresh known hosts and sessions in the sidebar buffer."
@@ -461,6 +712,7 @@ Installed on `rexel-connection-functions'."
     (pcase state
       ('connected
        (remhash host rexel-sidebar--conn-state)
+       (remhash host rexel-sidebar--conn-errors)
        (unless (member host rexel-sidebar--hosts)
          (setq rexel-sidebar--hosts (append rexel-sidebar--hosts (list host))))
        (rexel-sidebar--fetch-host host)
@@ -470,6 +722,7 @@ Installed on `rexel-connection-functions'."
        (rexel-sidebar--schedule-render))
       ('closed
        (remhash host rexel-sidebar--conn-state)
+       (remhash host rexel-sidebar--conn-errors)
        (remhash host rexel-sidebar--data)
        (rexel-sidebar--schedule-render)))))
 
@@ -495,7 +748,9 @@ label, as passed to `rexel-event-functions'."
                    (bid (alist-get 'block_id payload)))
          (remhash bid (rexel-sidebar--server-processes data))
          (remhash bid (rexel-sidebar--server-statuses data))
-         (remhash bid (rexel-sidebar--server-bells data)))
+         (remhash bid (rexel-sidebar--server-bells data))
+         (remhash bid (rexel-sidebar--server-seen-done data))
+         (remhash bid (rexel-sidebar--server-status-times data)))
        (rexel-sidebar--fetch-session host sid))
       ((or "client_connected" "client_disconnected")
        (rexel-sidebar--schedule-render))
@@ -516,6 +771,8 @@ label, as passed to `rexel-event-functions'."
                     (setf (alist-get (car entry) (gethash bid statuses)
                                      nil nil #'equal)
                           (cdr entry))
+                    (rexel-sidebar--note-status-change
+                     host bid (plist-get (cdr entry) :state))
                     (rexel-sidebar--schedule-render))))
                ("program_status_removed"
                 (when-let* ((ids (alist-get 'ids event))
@@ -526,11 +783,21 @@ label, as passed to `rexel-event-functions'."
                                          (seq-contains-p ids (car e)))
                                        cur)
                            statuses)
+                  (rexel-sidebar--note-status-change host bid)
                   (rexel-sidebar--schedule-render)))
                ("bell"
                 (unless (equal bid rexel-sidebar--active-block)
                   (puthash bid t (rexel-sidebar--server-bells data))
+                  (rexel-sidebar--sync-status-time host bid)
                   (rexel-sidebar--schedule-render)))))))))))
+
+(defun rexel-sidebar--on-program-status (_id _old new)
+  "Handle live `ghostel-program-status-functions' updates with NEW record."
+  (when (get-buffer rexel-sidebar-buffer-name)
+    (when (rexel-block-p)
+      (rexel-sidebar--note-status-change
+       (rexel-host) (rexel-block-id) (plist-get new :state)))
+    (rexel-sidebar--schedule-render)))
 
 (defun rexel-sidebar--on-window-change (_frame)
   "Update the tracked active Rex block when window selection changes."
@@ -538,13 +805,16 @@ label, as passed to `rexel-event-functions'."
     (let ((buf (window-buffer (selected-window))))
       (unless (equal (buffer-name buf) rexel-sidebar-buffer-name)
         (let ((bid (and (rexel-block-p buf) (rexel-block-id buf)))
-              (host (and (rexel-block-p buf) (rexel-host buf))))
+              (host (and (rexel-block-p buf) (rexel-host buf)))
+              (changed nil))
           (when bid
-            (rexel-sidebar--clear-bell host bid))
+            (setq changed (rexel-sidebar--mark-viewed host bid)))
           (unless (equal bid rexel-sidebar--active-block)
             (setq rexel-sidebar--active-block bid)
             (when rexel-sidebar-highlight-active-block
-              (rexel-sidebar--schedule-render))))))))
+              (setq changed t)))
+          (when changed
+            (rexel-sidebar--schedule-render)))))))
 
 
 ;;; Rendering
@@ -615,6 +885,8 @@ LAYER is the block's layer alist."
          (icon-props (list :host host :sid sid :bid bid :live (and live t)
                            :active active :bell bell
                            :block block :process proc))
+         (echo (rexel-sidebar--block-tooltip
+                host block proc live recs bell note))
          (start (point)))
     (insert "    ")
     (let ((beg (point)))
@@ -630,7 +902,9 @@ LAYER is the block's layer alist."
         (insert (propertize note 'face 'rexel-sidebar-muted-face)))
       (make-text-button beg (point)
                         :type 'rexel-sidebar-button
+                        'help-echo echo
                         'action (lambda (_btn) (rexel-sidebar--activate item))))
+    (put-text-property start (point) 'help-echo echo)
     (insert "\n")
     (put-text-property start (point) 'rexel-sidebar-item item)))
 
@@ -638,12 +912,13 @@ LAYER is the block's layer alist."
   "Insert the header and blocks for session SID (LABEL) on HOST."
   (let* ((attached (rexel-attached-p host sid))
          (collapsed (gethash (list 'session host sid) rexel-sidebar--collapsed))
-         (status (when (and collapsed rexel-sidebar-show-collapsed-status)
-                   (when-let* ((recs (rexel-sidebar--session-statuses host sid)))
-                     (ghostel-status-label recs))))
+         (recs (rexel-sidebar--session-statuses host sid))
+         (status (when (and collapsed rexel-sidebar-show-collapsed-status recs)
+                   (ghostel-status-label recs)))
          (item (list :type 'session :host host :sid sid))
          (icon-props (list :host host :sid sid :attached attached
                            :collapsed collapsed))
+         (echo (rexel-sidebar--session-tooltip host sid label attached recs))
          (start (point)))
     (insert "  ")
     (let ((beg (point)))
@@ -660,7 +935,9 @@ LAYER is the block's layer alist."
         (insert (propertize "  detached" 'face 'rexel-sidebar-muted-face)))
       (make-text-button beg (point)
                         :type 'rexel-sidebar-button
+                        'help-echo echo
                         'action (lambda (_btn) (rexel-sidebar--activate item))))
+    (put-text-property start (point) 'help-echo echo)
     (insert "\n")
     (put-text-property start (point) 'rexel-sidebar-item item)
     (unless collapsed
@@ -676,14 +953,21 @@ LAYER is the block's layer alist."
   (let* ((ready (rexel-sidebar--connected-p host))
          (collapsed (gethash (list 'host host) rexel-sidebar--collapsed))
          (conn-state (gethash host rexel-sidebar--conn-state))
+         (conn-err (and (not ready) (gethash host rexel-sidebar--conn-errors)))
          (state (cond (ready "")
                       ((eq conn-state 'lost) "  reconnecting...")
                       ((eq conn-state 'connecting) "  connecting...")
+                      (conn-err
+                       (concat "  error: " (rexel-sidebar--one-line conn-err)))
                       (t "  disconnected")))
+         (state-face (if conn-err
+                         'rexel-sidebar-error-face
+                       'rexel-sidebar-muted-face))
          (item (list :type 'host :host host))
          (icon-props (list :host host :connected ready
                            :state (or conn-state (if ready 'connected 'closed))
                            :collapsed collapsed))
+         (echo (rexel-sidebar--host-tooltip host ready conn-state conn-err))
          (start (point)))
     (let ((beg (point)))
       (insert (rexel-sidebar--icon 'host icon-props))
@@ -694,10 +978,12 @@ LAYER is the block's layer alist."
       (when (and ready collapsed)
         (insert (propertize " ..." 'face 'rexel-sidebar-muted-face)))
       (unless (string-empty-p state)
-        (insert (propertize state 'face 'rexel-sidebar-muted-face)))
+        (insert (propertize state 'face state-face)))
       (make-text-button beg (point)
                         :type 'rexel-sidebar-button
+                        'help-echo echo
                         'action (lambda (_btn) (rexel-sidebar--activate item))))
+    (put-text-property start (point) 'help-echo echo)
     (insert "\n")
     (put-text-property start (point) 'rexel-sidebar-item item)
     (when (and ready (not collapsed))
@@ -709,14 +995,69 @@ LAYER is the block's layer alist."
             (pcase-dolist (`(,sid . ,slabel) sessions)
               (rexel-sidebar--insert-session host sid slabel))))))))
 
+(defun rexel-sidebar--item-key-at (pos)
+  "Return the identity key of the sidebar item on the line of POS, or nil."
+  (save-excursion
+    (goto-char (min pos (point-max)))
+    (when-let* ((it (or (get-text-property (point) 'rexel-sidebar-item)
+                        (get-text-property (line-beginning-position)
+                                           'rexel-sidebar-item))))
+      (rexel-sidebar--item-key it))))
+
+(defun rexel-sidebar--find-item-pos (key)
+  "Return the position of the row with identity KEY in current buffer, or nil."
+  (when key
+    (save-excursion
+      (goto-char (point-min))
+      (let ((found nil))
+        (while (and (not found) (not (eobp)))
+          (let ((it (get-text-property (point) 'rexel-sidebar-item)))
+            (if (and it (equal (rexel-sidebar--item-key it) key))
+                (setq found (point))
+              (forward-line 1))))
+        found))))
+
+(defun rexel-sidebar--find-block-pos (bid)
+  "Return the position of the row for block ID BID in current buffer, or nil."
+  (when bid
+    (save-excursion
+      (goto-char (point-min))
+      (let ((found nil))
+        (while (and (not found) (not (eobp)))
+          (let ((it (get-text-property (point) 'rexel-sidebar-item)))
+            (if (and it (eq (plist-get it :type) 'block)
+                     (equal (plist-get it :bid) bid))
+                (setq found (point))
+              (forward-line 1))))
+        found))))
+
+(defun rexel-sidebar--bring-row-into-view (win pos)
+  "Put WIN's point at POS and scroll WIN minimally if POS is off-screen."
+  (set-window-point win pos)
+  (let ((height (window-body-height win))
+        (top (line-number-at-pos (window-start win)))
+        (at (line-number-at-pos pos)))
+    (unless (and (>= at top) (< at (+ top height)))
+      (set-window-start
+       win
+       (save-excursion
+         (goto-char pos)
+         (forward-line (- 1 (max 1 height)))
+         (point))
+       t))))
+
 (defun rexel-sidebar--render ()
   "Re-render the sidebar buffer from connected hosts and cached snapshots."
   (when-let* ((buf (get-buffer rexel-sidebar-buffer-name)))
     (with-current-buffer buf
-      (let* ((win (get-buffer-window buf t))
-             (old-item (get-text-property (point) 'rexel-sidebar-item))
-             (old-key (and old-item (rexel-sidebar--item-key old-item)))
-             (old-start (and (window-live-p win) (window-start win)))
+      (let* ((wins (get-buffer-window-list buf nil t))
+             (saved (mapcar (lambda (win)
+                              (list win
+                                    (rexel-sidebar--item-key-at
+                                     (window-point win))
+                                    (line-number-at-pos (window-start win))))
+                            wins))
+             (old-key (rexel-sidebar--item-key-at (point)))
              (inhibit-read-only t))
         (erase-buffer)
         (if (null rexel-sidebar--hosts)
@@ -727,17 +1068,29 @@ LAYER is the block's layer alist."
               (unless first (insert "\n"))
               (setq first nil)
               (rexel-sidebar--insert-host host))))
-        (goto-char (point-min))
-        (when old-key
-          (let ((found nil))
-            (while (and (not found) (not (eobp)))
-              (let ((it (get-text-property (point) 'rexel-sidebar-item)))
-                (if (and it (equal (rexel-sidebar--item-key it) old-key))
-                    (setq found (point))
-                  (forward-line 1))))
-            (goto-char (or found (point-min)))))
-        (when (and (window-live-p win) old-start)
-          (set-window-start win (min old-start (point-max)) t))))))
+        (goto-char (or (rexel-sidebar--find-item-pos old-key) (point-min)))
+        (pcase-dolist (`(,win ,key ,start-line) saved)
+          (when (window-live-p win)
+            (set-window-start
+             win
+             (save-excursion
+               (goto-char (point-min))
+               (forward-line (max 0 (1- start-line)))
+               (point))
+             t)
+            (set-window-point
+             win (or (rexel-sidebar--find-item-pos key) (point-min)))
+            (when (and rexel-sidebar-highlight-active-block
+                       (not (eq win (selected-window)))
+                       (not (equal (window-parameter win 'rexel-sidebar-followed)
+                                   rexel-sidebar--active-block)))
+              (unless rexel-sidebar--active-block
+                (set-window-parameter win 'rexel-sidebar-followed nil))
+              (when-let* ((row (rexel-sidebar--find-block-pos
+                                rexel-sidebar--active-block)))
+                (set-window-parameter win 'rexel-sidebar-followed
+                                      rexel-sidebar--active-block)
+                (rexel-sidebar--bring-row-into-view win row)))))))))
 
 (defun rexel-sidebar--schedule-render (&rest _)
   "Schedule a debounced re-render of the sidebar buffer."
@@ -796,8 +1149,39 @@ LAYER is the block's layer alist."
      (let ((host (rexel-sidebar--require-connected (plist-get item :host)))
            (sid (plist-get item :sid))
            (bid (plist-get item :bid)))
-       (rexel-sidebar--clear-bell host bid)
+       (when (rexel-sidebar--mark-viewed host bid)
+         (rexel-sidebar--schedule-render))
        (rexel-show-block host sid bid rexel-sidebar-block-display-action)))))
+
+(defun rexel-sidebar--block-at-point ()
+  "Return `(HOST SID BID)' for the terminal block at point, or signal error."
+  (let ((item (rexel-sidebar--item-at-point)))
+    (unless (eq (plist-get item :type) 'block)
+      (user-error "Point is not on a block"))
+    (list (rexel-sidebar--require-connected (plist-get item :host))
+          (plist-get item :sid)
+          (plist-get item :bid))))
+
+(defun rexel-sidebar-peek ()
+  "Display the terminal block at point in the main window without leaving."
+  (interactive)
+  (pcase-let* ((`(,host ,sid ,bid) (rexel-sidebar--block-at-point))
+               (live (rexel-sidebar--block-buffer host bid)))
+    (when (rexel-sidebar--mark-viewed host bid)
+      (rexel-sidebar--schedule-render))
+    (if live
+        (display-buffer live rexel-sidebar-block-display-action)
+      (rexel-show-block host sid bid
+                        (rexel-sidebar--peek-display-action
+                         (selected-window))))))
+
+(defun rexel-sidebar-split ()
+  "Open the terminal block at point in a new split beside the main window."
+  (interactive)
+  (pcase-let ((`(,host ,sid ,bid) (rexel-sidebar--block-at-point)))
+    (when (rexel-sidebar--mark-viewed host bid)
+      (rexel-sidebar--schedule-render))
+    (rexel-show-block host sid bid (cons #'rexel-sidebar--display-in-split nil))))
 
 (defun rexel-sidebar--move (step)
   "Move point by STEP lines to the next Rex item, staying put if none."
@@ -988,19 +1372,22 @@ Interactively, ask for LABEL only with a prefix argument, as
 
 (defun rexel-sidebar--attention-rank (host bid)
   "Return urgency rank for block BID on HOST, or nil if no attention needed.
-Lower numbers are more urgent: `blocked' (0), `error' (1), `done' (2),
-unread bell (3)."
-  (let* ((recs (rexel-sidebar--block-statuses host bid))
-         (states (mapcar (lambda (entry) (plist-get (cdr entry) :state)) recs))
-         (data (gethash host rexel-sidebar--data))
-         (bell (and data (gethash bid (rexel-sidebar--server-bells data)))))
-    (or (cl-loop for state in rexel-sidebar--attention-urgency
-                 for idx from 0
-                 when (memq state states) return idx)
-        (and bell (length rexel-sidebar--attention-urgency)))))
+Lower numbers are more urgent: `blocked' (0), `error' (1), unread
+`done' (2), unread bell (3)."
+  (when-let* ((state (rexel-sidebar--attention-state host bid)))
+    (or (cl-position state rexel-sidebar--attention-urgency)
+        (length rexel-sidebar--attention-urgency))))
+
+(defun rexel-sidebar--attention-time (host bid)
+  "Return waiting start timestamp for block BID on HOST, or 0 if unknown."
+  (or (when-let* ((data (gethash host rexel-sidebar--data))
+                  (entry (gethash bid (rexel-sidebar--server-status-times data))))
+        (cdr entry))
+      0))
 
 (defun rexel-sidebar--attention-blocks ()
-  "Return `(HOST SID BID)' triples needing attention, most urgent first."
+  "Return `(HOST SID BID)' triples needing attention, most urgent first.
+Within the same urgency rank, blocks waiting longest come first."
   (let (ranked)
     (dolist (host rexel-sidebar--hosts)
       (when (rexel-sidebar--connected-p host)
@@ -1009,24 +1396,131 @@ unread bell (3)."
             (when-let* ((view (gethash sid (rexel-sidebar--server-views data))))
               (dolist (bid (rexel-sidebar--view-terminal-block-ids view))
                 (when-let* ((rank (rexel-sidebar--attention-rank host bid)))
-                  (push (cons rank (list host sid bid)) ranked))))))))
-    (mapcar #'cdr (sort (nreverse ranked) (lambda (a b) (< (car a) (car b)))))))
+                  (push (list rank (rexel-sidebar--attention-time host bid)
+                              host sid bid)
+                        ranked))))))))
+    (mapcar #'cddr
+            (sort (nreverse ranked)
+                  (lambda (a b)
+                    (if (= (car a) (car b))
+                        (< (cadr a) (cadr b))
+                      (< (car a) (car b))))))))
+
+(defun rexel-sidebar--origin-buffer-name ()
+  "Return the name of the main buffer the user was working in."
+  (let ((win (if (equal (buffer-name) rexel-sidebar-buffer-name)
+                 (rexel-sidebar--main-window)
+               (selected-window))))
+    (if (window-live-p win)
+        (buffer-name (window-buffer win))
+      (buffer-name))))
 
 ;;;###autoload
 (defun rexel-sidebar-next-attention ()
   "Show the most urgent Rex block needing attention, attached or detached.
-Considers `blocked', `error' and `done' program statuses as well as
-unread bells across all connected servers tracked by the sidebar."
+Considers `blocked', `error' and unread `done' program statuses as well
+as unread bells across all connected servers tracked by the sidebar.
+Within the same urgency level, blocks waiting longest come first.
+
+Once all blocks in a triage run have been handled, invoking this command
+offers to return to the window layout where the run began; pressing it
+once more restores that layout."
   (interactive)
-  (let ((items (rexel-sidebar--attention-blocks)))
-    (unless items
+  (let* ((items (rexel-sidebar--attention-blocks))
+         (cur (or (rexel-block-id) rexel-sidebar--active-block))
+         (run (and rexel-sidebar--attention-run
+                   (member cur (plist-get rexel-sidebar--attention-run :visited))
+                   rexel-sidebar--attention-run)))
+    (cond
+     (items
+      (let* ((visited (plist-get run :visited))
+             (unvisited (seq-remove (lambda (it) (member (caddr it) visited))
+                                    items))
+             (next (or (car unvisited)
+                       (let ((idx (cl-position cur items
+                                               :key #'caddr :test #'equal)))
+                         (nth (if idx (mod (1+ idx) (length items)) 0) items))))
+             (host (nth 0 next))
+             (sid (nth 1 next))
+             (bid (nth 2 next))
+             (reason (rexel-sidebar--attention-state host bid))
+             (label (rexel-sidebar--block-summary host sid bid))
+             (base (or run
+                       (list :windows (current-window-configuration)
+                             :buffer (rexel-sidebar--origin-buffer-name))))
+             (new-visited (if unvisited (cons bid visited) (list bid))))
+        (setq rexel-sidebar--attention-run
+              (list :windows (plist-get base :windows)
+                    :buffer (plist-get base :buffer)
+                    :visited new-visited
+                    :offered nil))
+        (when (rexel-sidebar--mark-viewed host bid)
+          (rexel-sidebar--schedule-render))
+        (rexel-show-block host sid bid rexel-sidebar-block-display-action)
+        (let ((more (length (seq-remove
+                             (lambda (it) (equal (caddr it) bid))
+                             (rexel-sidebar--attention-blocks)))))
+          (if (> more 0)
+              (message "%s: %s (%d more waiting)" label reason more)
+            (message "%s: %s" label reason)))))
+     ((not run)
+      (setq rexel-sidebar--attention-run nil)
       (user-error "No Rex block needs attention"))
-    (pcase-let* ((cur (or (rexel-block-id) rexel-sidebar--active-block))
-                 (idx (cl-position cur items :key #'caddr :test #'equal))
-                 (`(,host ,sid ,bid)
-                  (nth (if idx (mod (1+ idx) (length items)) 0) items)))
-      (rexel-sidebar--clear-bell host bid)
-      (rexel-show-block host sid bid rexel-sidebar-block-display-action))))
+     ((plist-get run :offered)
+      (let ((origin (plist-get run :buffer))
+            (cfg (plist-get run :windows)))
+        (setq rexel-sidebar--attention-run nil)
+        (when (window-configuration-p cfg)
+          (set-window-configuration cfg))
+        (message "Returned to %s" (or origin "previous layout"))))
+     (t
+      (setq rexel-sidebar--attention-run
+            (plist-put (copy-sequence run) :offered t))
+      (message
+       "No Rex block needs attention; %s again returns to %s"
+       (substitute-command-keys "\\[rexel-sidebar-next-attention]")
+       (or (plist-get run :buffer) "previous layout"))))))
+
+(defconst rexel-sidebar--help-commands
+  '((rexel-sidebar-activate "Connect host, fold/unfold, or open block")
+    (rexel-sidebar-peek "Show block in main window without leaving")
+    (rexel-sidebar-split "Open block in a split beside the main window")
+    (rexel-sidebar-next "Move to next item")
+    (rexel-sidebar-previous "Move to previous item")
+    (rexel-sidebar-toggle-collapse "Fold or unfold host or session")
+    (rexel-sidebar-toggle-collapse-all "Fold or unfold all sessions")
+    (rexel-sidebar-next-attention "Jump to next block needing attention")
+    (rexel-sidebar-attach "Attach to session")
+    (rexel-sidebar-sync-layout "Attach and rebuild frame from session layout")
+    (rexel-sidebar-detach "Detach from session")
+    (rexel-sidebar-new-tab "Create a new terminal tab in session")
+    (rexel-sidebar-new-session "Create a new session on host (C-u for label)")
+    (rexel-sidebar-rename-session "Rename session")
+    (rexel-sidebar-move-tab "Move block's tab to another session")
+    (rexel-sidebar-close-block "Close terminal block")
+    (rexel-sidebar-destroy-session "Destroy session")
+    (rexel-sidebar-disconnect "Disconnect from server")
+    (revert-buffer "Refresh hosts and sessions")
+    (rexel-sidebar-help "Show this help")
+    (quit-window "Close sidebar window"))
+  "Commands listed by `rexel-sidebar-help' in display order.")
+
+(defvar rexel-sidebar-mode-map)
+
+(defun rexel-sidebar-help ()
+  "Display a concise summary of `rexel-sidebar-mode' key bindings."
+  (interactive)
+  (help-setup-xref (list #'rexel-sidebar-help) (called-interactively-p 'interactive))
+  (with-help-window (help-buffer)
+    (princ "Rex sidebar keys\n\n")
+    (pcase-dolist (`(,cmd ,desc) rexel-sidebar--help-commands)
+      (when-let* ((keys (seq-remove
+                         (lambda (k) (and (> (length k) 0)
+                                          (mouse-event-p (aref k 0))))
+                         (where-is-internal cmd (list rexel-sidebar-mode-map)))))
+        (princ (format "  %-10s %s\n"
+                       (key-description (car keys))
+                       desc))))))
 
 
 ;;; Mode and entry points
@@ -1036,6 +1530,8 @@ unread bells across all connected servers tracked by the sidebar."
     (define-key map (kbd "n") #'rexel-sidebar-next)
     (define-key map (kbd "p") #'rexel-sidebar-previous)
     (define-key map (kbd "RET") #'rexel-sidebar-activate)
+    (define-key map (kbd "SPC") #'rexel-sidebar-peek)
+    (define-key map (kbd "s") #'rexel-sidebar-split)
     (define-key map (kbd "TAB") #'rexel-sidebar-toggle-collapse)
     (define-key map (kbd "<backtab>") #'rexel-sidebar-toggle-collapse-all)
     (define-key map (kbd "S-TAB") #'rexel-sidebar-toggle-collapse-all)
@@ -1050,6 +1546,7 @@ unread bells across all connected servers tracked by the sidebar."
     (define-key map (kbd "K") #'rexel-sidebar-destroy-session)
     (define-key map (kbd "D") #'rexel-sidebar-disconnect)
     (define-key map (kbd "!") #'rexel-sidebar-next-attention)
+    (define-key map (kbd "?") #'rexel-sidebar-help)
     map)
   "Keymap for `rexel-sidebar-mode'.")
 
@@ -1077,27 +1574,41 @@ unread bells across all connected servers tracked by the sidebar."
     (remove-hook 'rexel-event-functions #'rexel-sidebar--on-server-event)
     (remove-hook 'rexel-connection-functions #'rexel-sidebar--on-connection)
     (remove-hook 'rexel-block-mode-hook #'rexel-sidebar--schedule-render)
-    (remove-hook 'ghostel-program-status-functions #'rexel-sidebar--schedule-render)
+    (remove-hook 'ghostel-program-status-functions #'rexel-sidebar--on-program-status)
     (remove-hook 'window-selection-change-functions
                  #'rexel-sidebar--on-window-change)
     (when rexel-sidebar--render-timer
       (cancel-timer rexel-sidebar--render-timer)
       (setq rexel-sidebar--render-timer nil))
+    (setq rexel-sidebar--attention-run nil)
     (clrhash rexel-sidebar--data)
     (clrhash rexel-sidebar--conn-state)
+    (clrhash rexel-sidebar--conn-errors)
     (when idle-hosts
       ;; `rexel-disconnect' waits for server answers; defer off kill-buffer-hook.
       (run-at-time 0 nil #'rexel-sidebar--disconnect-idle-hosts idle-hosts))))
 
+(defun rexel-sidebar--quiet-display ()
+  "Disable line numbers and wrapping in the sidebar buffer."
+  (when (derived-mode-p 'rexel-sidebar-mode)
+    (when (fboundp 'display-line-numbers-mode)
+      (display-line-numbers-mode -1))
+    (when (bound-and-true-p visual-line-mode)
+      (visual-line-mode -1))
+    (setq-local truncate-lines t)))
+
 (define-derived-mode rexel-sidebar-mode special-mode "Rex"
   "Major mode for listing Rex hosts, sessions and terminal blocks."
   (setq-local truncate-lines t
+              cursor-in-non-selected-windows nil
               revert-buffer-function #'rexel-sidebar--revert)
+  (add-hook 'after-change-major-mode-hook #'rexel-sidebar--quiet-display 90 t)
+  (rexel-sidebar--quiet-display)
   (add-hook 'kill-buffer-hook #'rexel-sidebar--cleanup nil t)
   (add-hook 'rexel-event-functions #'rexel-sidebar--on-server-event)
   (add-hook 'rexel-connection-functions #'rexel-sidebar--on-connection)
   (add-hook 'rexel-block-mode-hook #'rexel-sidebar--schedule-render)
-  (add-hook 'ghostel-program-status-functions #'rexel-sidebar--schedule-render)
+  (add-hook 'ghostel-program-status-functions #'rexel-sidebar--on-program-status)
   (add-hook 'window-selection-change-functions
             #'rexel-sidebar--on-window-change))
 
@@ -1107,12 +1618,13 @@ unread bells across all connected servers tracked by the sidebar."
          (pcase rexel-sidebar-display-action
            ('default nil)
            ('nil
-            (let ((size-key (if (memq rexel-sidebar-side '(top bottom))
-                                'window-height
-                              'window-width)))
+            (let* ((vertical (memq rexel-sidebar-side '(top bottom)))
+                   (size-key (if vertical 'window-height 'window-width))
+                   (preserve (if vertical '(nil . t) '(t . nil))))
               `(display-buffer-in-side-window
                 (side . ,rexel-sidebar-side)
                 (,size-key . ,rexel-sidebar-width)
+                (preserve-size . ,preserve)
                 (dedicated . t)
                 (window-parameters . ((no-delete-other-windows . t))))))
            (custom custom))))
@@ -1142,6 +1654,24 @@ unread bells across all connected servers tracked by the sidebar."
             (win (get-buffer-window buf)))
       (delete-window win)
     (rexel-sidebar)))
+
+;;;###autoload
+(defun rexel-sidebar-toggle-focus ()
+  "Toggle focus between the Rex sidebar and the most recent main window."
+  (interactive)
+  (if (equal (buffer-name) rexel-sidebar-buffer-name)
+      (let ((main (rexel-sidebar--main-window)))
+        (if (and (window-live-p main) (not (eq main (selected-window))))
+            (select-window main)
+          (user-error "No main window to switch to")))
+    (rexel-sidebar)))
+
+(defun rexel-sidebar-unload-function ()
+  "Tear down `rexel-sidebar' buffers, hooks and timers for `unload-feature'."
+  (when-let* ((buf (get-buffer rexel-sidebar-buffer-name)))
+    (kill-buffer buf))
+  (rexel-sidebar--cleanup)
+  nil)
 
 (provide 'rexel-sidebar)
 

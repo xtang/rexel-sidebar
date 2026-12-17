@@ -17,11 +17,20 @@ program status helpers (=ghostel= 0.69.0+), with zero UI dependencies.
   session, process, OSC 7501 program status and bell updates — including
   on detached sessions.
 - *Emacs-native buffer and window handling:* Plain =special-mode= buffer
-  with standard =g= / =q= bindings, clickable buttons, and a side window
-  with =no-delete-other-windows= (or full =display-buffer-alist= control).
+  with standard =g= / =q= bindings, clickable buttons, hover tooltips,
+  size-preserving side windows with =no-delete-other-windows= (or full
+  =display-buffer-alist= control), and quiet display defaults (no line
+  numbers or line wrapping).
+- *Fast scanning and navigation:* Open blocks in the most recently used
+  main window (=RET=), peek without leaving the sidebar (=SPC=), open in
+  a split (=s=), toggle focus between the sidebar and main window
+  (=rexel-sidebar-toggle-focus=), and press =?= for a live key summary.
 - *Attention jumping:* =M-x rexel-sidebar-next-attention= (or =!= in the
   sidebar) cycles through blocks needing attention (=blocked=, =error=,
-  =done=, or unread bell) across attached and detached sessions alike.
+  unread =done=, or unread bell), oldest-waiting first within each
+  urgency level, across attached and detached sessions alike.  Once
+  every waiting block has been handled, invoking it again offers to
+  return to the window layout where you started.
 - *Theme- and icon-friendly:* Semantic faces inheriting from built-in
   Emacs faces, plus optional =rexel-sidebar-icon-function= and
   =rexel-sidebar-block-label-function= hooks.
@@ -41,6 +50,7 @@ On Emacs 30+:
   :vc (:url "https://github.com/xtang/rexel-sidebar")
   :bind (:map rexel-prefix-map
               ("s" . rexel-sidebar-toggle)
+              ("w" . rexel-sidebar-toggle-focus)
               ("!" . rexel-sidebar-next-attention)))
 #+end_src
 
@@ -54,6 +64,8 @@ In =*Rex*= (=rexel-sidebar-mode=):
 |---------+------------------------------------+-------------------------------------------------|
 | =n= / =p= | =rexel-sidebar-next= / =previous=      | Move to next / previous item                    |
 | =RET=     | =rexel-sidebar-activate=             | Connect host, fold/unfold, or open block        |
+| =SPC=     | =rexel-sidebar-peek=                 | Display block in main window without leaving    |
+| =s=       | =rexel-sidebar-split=                | Open block in a split beside the main window    |
 | =TAB=     | =rexel-sidebar-toggle-collapse=      | Fold / unfold host or session at point          |
 | =S-TAB=   | =rexel-sidebar-toggle-collapse-all=  | Fold / unfold all sessions                      |
 | =a=       | =rexel-sidebar-attach=               | Attach to session at point                      |
@@ -68,6 +80,7 @@ In =*Rex*= (=rexel-sidebar-mode=):
 | =D=       | =rexel-sidebar-disconnect=           | Disconnect from server at point                 |
 | =!=       | =rexel-sidebar-next-attention=       | Jump to next block needing attention            |
 | =g=       | =revert-buffer=                      | Refresh known hosts and sessions                |
+| =?=       | =rexel-sidebar-help=                 | Show key binding summary                        |
 | =q=       | =quit-window=                        | Close the sidebar window                        |
 
 * Customization
@@ -78,7 +91,7 @@ In =*Rex*= (=rexel-sidebar-mode=):
 | =rexel-sidebar-side=                     | =left=          | Frame side for the default side window (=left=, =right=, =top=, =bottom=)        |
 | =rexel-sidebar-width=                    | =32=            | Width (or height for top/bottom) of the default side window                |
 | =rexel-sidebar-display-action=           | =nil=           | =nil= for managed side window, =default= for =display-buffer-alist=, or action |
-| =rexel-sidebar-block-display-action=     | other window  | =display-buffer= action used when opening a block from the sidebar           |
+| =rexel-sidebar-block-display-action=     | main window   | =display-buffer= action used when opening a block from the sidebar           |
 | =rexel-sidebar-auto-connect=             | =local=         | Hosts connected automatically on revert (=local=, =all=, =nil=, or list)       |
 | =rexel-sidebar-show-collapsed-status=    | =t=             | Roll up block program statuses onto collapsed session headers              |
 | =rexel-sidebar-highlight-active-block=   | =t=             | Highlight the currently focused Rex block in the sidebar                   |
