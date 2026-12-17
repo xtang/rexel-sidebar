@@ -266,10 +266,43 @@ Keys are `:windows', `:buffer', `:visited' and `:offered'.")
       (alist-get 'code err)
       "unknown error"))
 
+(defconst rexel-sidebar--server-length
+  (length (cl-struct-slot-info 'rexel-sidebar--server))
+  "Expected record length of `rexel-sidebar--server' instances.")
+
+(defun rexel-sidebar--upgrade-server (entry)
+  "Return ENTRY upgraded to the current `rexel-sidebar--server' layout."
+  (if (and (rexel-sidebar--server-p entry)
+           (= (length entry) rexel-sidebar--server-length))
+      entry
+    (let ((fresh (rexel-sidebar--make-server)))
+      (when (rexel-sidebar--server-p entry)
+        (let ((copy-len (min (length entry) rexel-sidebar--server-length)))
+          (dotimes (i (1- copy-len))
+            (aset fresh (1+ i) (aref entry (1+ i))))))
+      fresh)))
+
+(defun rexel-sidebar--migrate-data ()
+  "Upgrade any cached `rexel-sidebar--server' records after a hot reload."
+  (when (hash-table-p rexel-sidebar--data)
+    (let (stale)
+      (maphash (lambda (host entry)
+                 (unless (and (rexel-sidebar--server-p entry)
+                              (= (length entry) rexel-sidebar--server-length))
+                   (push (cons host entry) stale)))
+               rexel-sidebar--data)
+      (pcase-dolist (`(,host . ,entry) stale)
+        (puthash host (rexel-sidebar--upgrade-server entry)
+                 rexel-sidebar--data)))))
+
 (defun rexel-sidebar--server-data (host)
-  "Return the `rexel-sidebar--server' for HOST, creating one if absent."
-  (or (gethash host rexel-sidebar--data)
-      (puthash host (rexel-sidebar--make-server) rexel-sidebar--data)))
+  "Return the `rexel-sidebar--server' for HOST, creating or upgrading it."
+  (let ((entry (gethash host rexel-sidebar--data)))
+    (if (and (rexel-sidebar--server-p entry)
+             (= (length entry) rexel-sidebar--server-length))
+        entry
+      (puthash host (rexel-sidebar--upgrade-server entry)
+               rexel-sidebar--data))))
 
 (defun rexel-sidebar--connected-p (host)
   "Return non-nil if Emacs has an open connection to HOST."
@@ -519,7 +552,8 @@ Intended as a `display-buffer' action function."
               (state (plist-get plist :state))
               (app (plist-get plist :app))
               (kind (plist-get plist :kind))
-              (msg (plist-get plist :message)))
+              (msg (or (plist-get plist :msg)
+                       (plist-get plist :message))))
          (string-join
           (delq nil
                 (list (and app (not (string-empty-p app)) app)
@@ -1672,6 +1706,24 @@ once more restores that layout."
     (kill-buffer buf))
   (rexel-sidebar--cleanup)
   nil)
+
+(defun rexel-sidebar--migrate-on-reload ()
+  "Migrate cached server records, keymap and hooks after a hot reload."
+  (rexel-sidebar--migrate-data)
+  (when (boundp 'rexel-sidebar-mode-map)
+    (dolist (binding `(("SPC" . ,#'rexel-sidebar-peek)
+                       ("s"   . ,#'rexel-sidebar-split)
+                       ("?"   . ,#'rexel-sidebar-help)))
+      (unless (lookup-key rexel-sidebar-mode-map (kbd (car binding)))
+        (define-key rexel-sidebar-mode-map (kbd (car binding)) (cdr binding)))))
+  (when (get-buffer rexel-sidebar-buffer-name)
+    (remove-hook 'ghostel-program-status-functions
+                 #'rexel-sidebar--schedule-render)
+    (add-hook 'ghostel-program-status-functions
+              #'rexel-sidebar--on-program-status)))
+
+(when (featurep 'rexel-sidebar)
+  (rexel-sidebar--migrate-on-reload))
 
 (provide 'rexel-sidebar)
 

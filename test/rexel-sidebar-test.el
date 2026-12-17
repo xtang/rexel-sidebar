@@ -646,7 +646,7 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
                                           (cwd . "/Users/me/proj"))))
                  (rexel-sidebar--server-processes data))
         (puthash "blk-1" '(("" :state blocked :kind input :app "claude"
-                            :message "Approve bash"))
+                            :msg "Approve bash"))
                  (rexel-sidebar--server-statuses data)))
       (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
                 ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
@@ -892,6 +892,27 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
     (should-not (memq #'rexel-sidebar--on-server-event rexel-event-functions))
     (should-not (memq #'rexel-sidebar--on-program-status
                       ghostel-program-status-functions))))
+
+(ert-deftest rexel-sidebar-test-migrate-legacy-server-struct ()
+  "Hot-reloading upgrades legacy 5-slot server structs without losing data."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((views (make-hash-table :test #'equal))
+           (procs (make-hash-table :test #'equal))
+           (statuses (make-hash-table :test #'equal))
+           (bells (make-hash-table :test #'equal))
+           (legacy (record 'rexel-sidebar--server
+                           '(("sid-1" . "work")) views procs statuses bells)))
+      (puthash "blk-1" t bells)
+      (puthash nil legacy rexel-sidebar--data)
+      (rexel-sidebar--migrate-data)
+      (let ((upgraded (gethash nil rexel-sidebar--data)))
+        (should (= (length upgraded) rexel-sidebar--server-length))
+        (should (equal (rexel-sidebar--server-sessions upgraded)
+                       '(("sid-1" . "work"))))
+        (should (eq (rexel-sidebar--server-views upgraded) views))
+        (should (gethash "blk-1" (rexel-sidebar--server-bells upgraded)))
+        (should (hash-table-p (rexel-sidebar--server-seen-done upgraded)))
+        (should (hash-table-p (rexel-sidebar--server-status-times upgraded)))))))
 
 (provide 'rexel-sidebar-test)
 
