@@ -2,18 +2,22 @@ EMACS      ?= emacs
 EMACSFLAGS ?=
 
 XDG_CACHE_HOME ?= $(HOME)/.cache
+COMPAT_DIR     ?= $(firstword $(wildcard $(HOME)/.emacs.d/lib/compat) $(XDG_CACHE_HOME)/compat)
 GHOSTEL_DIR    ?= $(firstword $(wildcard $(HOME)/.emacs.d/lib/ghostel) $(XDG_CACHE_HOME)/ghostel)
 WEBSOCKET_DIR  ?= $(firstword $(wildcard $(HOME)/.emacs.d/lib/websocket) $(XDG_CACHE_HOME)/emacs-websocket)
 REXEL_DIR      ?= $(firstword $(wildcard $(HOME)/.emacs.d/lib/rexel) $(XDG_CACHE_HOME)/rexel)
 LINT_ELPA_DIR  ?= $(XDG_CACHE_HOME)/rexel-sidebar-lint-elpa
 LINT_DEPS_STAMP := $(LINT_ELPA_DIR)/.deps-installed
 
-LOAD_PATH = -L "$(WEBSOCKET_DIR)" -L "$(GHOSTEL_DIR)/lisp" -L "$(REXEL_DIR)/lisp" -L .
+LOAD_PATH = -L "$(COMPAT_DIR)" -L "$(WEBSOCKET_DIR)" -L "$(GHOSTEL_DIR)/lisp" -L "$(REXEL_DIR)/lisp" -L .
 PKG       = rexel-sidebar
 
 .PHONY: all byte-compile test lint package-lint checkdoc internals clean
 
 all: byte-compile test lint
+
+$(COMPAT_DIR):
+	git clone --depth 1 https://github.com/emacs-compat/compat.git "$@"
 
 $(GHOSTEL_DIR):
 	git clone --depth 1 https://github.com/dakra/ghostel.git "$@"
@@ -24,7 +28,7 @@ $(WEBSOCKET_DIR):
 $(REXEL_DIR):
 	git clone --depth 1 https://github.com/dakra/rexel.git "$@"
 
-$(PKG).elc: $(PKG).el | $(GHOSTEL_DIR) $(WEBSOCKET_DIR) $(REXEL_DIR)
+$(PKG).elc: $(PKG).el | $(COMPAT_DIR) $(GHOSTEL_DIR) $(WEBSOCKET_DIR) $(REXEL_DIR)
 	$(EMACS) --batch $(EMACSFLAGS) -Q $(LOAD_PATH) \
 		--eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile $<
 
