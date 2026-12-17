@@ -272,7 +272,8 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
              (pcase kind ('host "H ") ('session "S ") ('block "B "))))
           (rexel-sidebar-block-label-function
            (lambda (block _proc _live)
-             (concat "custom:" (alist-get 'label block))))
+             (concat "custom:" (alist-get 'label block)
+                     "  " (propertize "~/dir" 'face 'shadow))))
           (view (rexel-sidebar-test--make-view "proj" '(("blk-1" "shell")))))
       (let ((data (rexel-sidebar--server-data nil)))
         (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "proj")))
@@ -295,10 +296,13 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
           (should (string-search "H local" (buffer-string)))
           (should (string-search "B [blocked] custom:shell" (buffer-string)))
           (should (string-search "H macmini  disconnected" (buffer-string)))
-          ;; Active block uses `rexel-sidebar-block-active-face'.
-          (let ((pos (string-search "custom:shell" (buffer-string))))
+          ;; Active block uses `rexel-sidebar-block-active-face', while
+          ;; explicit per-span faces from the label function are preserved.
+          (let ((pos (string-search "custom:shell" (buffer-string)))
+                (dir-pos (string-search "~/dir" (buffer-string))))
             (should (eq (get-text-property (1+ pos) 'face)
-                        'rexel-sidebar-block-active-face)))
+                        'rexel-sidebar-block-active-face))
+            (should (eq (get-text-property (1+ dir-pos) 'face) 'shadow)))
           ;; Collapse all hides blocks and rolls up session status.
           (rexel-sidebar-toggle-collapse-all)
           (should-not (string-search "custom:shell" (buffer-string)))

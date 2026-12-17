@@ -579,6 +579,18 @@ label, as passed to `rexel-event-functions'."
            (funcall rexel-sidebar-icon-function kind props))
       ""))
 
+(defun rexel-sidebar--apply-default-face (text face)
+  "Return a copy of TEXT with FACE applied to spans that have no `face'."
+  (let ((copy (copy-sequence text))
+        (pos 0)
+        (len (length text)))
+    (while (< pos len)
+      (let ((next (next-single-property-change pos 'face copy len)))
+        (unless (get-text-property pos 'face copy)
+          (put-text-property pos next 'face face copy))
+        (setq pos next)))
+    copy))
+
 (define-button-type 'rexel-sidebar-button
   'face nil
   'follow-link t)
@@ -611,8 +623,9 @@ LAYER is the block's layer alist."
         (insert (string-trim-left status) " "))
       (when bell
         (insert (propertize "!" 'face 'rexel-sidebar-bell-face) " "))
-      (insert (propertize (rexel-sidebar--block-label block proc live)
-                          'face face))
+      (insert (rexel-sidebar--apply-default-face
+               (rexel-sidebar--block-label block proc live)
+               face))
       (unless (string-empty-p note)
         (insert (propertize note 'face 'rexel-sidebar-muted-face)))
       (make-text-button beg (point)
