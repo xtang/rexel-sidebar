@@ -1,0 +1,131 @@
+#+TITLE: rexel-sidebar
+
+A lightweight, Emacs-native sidebar for [[https://github.com/dakra/rexel][Rexel]], listing your Rex hosts,
+sessions (attached and detached), and terminal blocks in a live
+=special-mode= buffer.
+
+Built strictly on Rexel's public Lisp API (=rexel= 0.8.0+) and Ghostel's
+program status helpers (=ghostel= 0.69.0+), with zero UI dependencies.
+
+* Features
+
+- *Hosts, sessions and blocks at a glance:* Already-connected servers and
+  this machine's server list their sessions immediately; remote hosts
+  connect on demand (or automatically via =rexel-sidebar-auto-connect=).
+- *Event-driven, zero polling:* Subscribes to Rex server events
+  (=rexel-event-functions= and =rexel-connection-functions=) for live
+  session, process, OSC 7501 program status and bell updates — including
+  on detached sessions.
+- *Emacs-native buffer and window handling:* Plain =special-mode= buffer
+  with standard =g= / =q= bindings, clickable buttons, and a side window
+  with =no-delete-other-windows= (or full =display-buffer-alist= control).
+- *Attention jumping:* =M-x rexel-sidebar-next-attention= (or =!= in the
+  sidebar) cycles through blocks needing attention (=blocked=, =error=,
+  =done=, or unread bell) across attached and detached sessions alike.
+- *Theme- and icon-friendly:* Semantic faces inheriting from built-in
+  Emacs faces, plus optional =rexel-sidebar-icon-function= and
+  =rexel-sidebar-block-label-function= hooks.
+
+* Requirements
+
+- Emacs 28.1 or later
+- [[https://github.com/dakra/rexel][rexel]] 0.8.0 or later
+- [[https://github.com/dakra/ghostel][ghostel]] 0.69.0 or later
+
+* Installation
+
+On Emacs 30+:
+
+#+begin_src emacs-lisp
+(use-package rexel-sidebar
+  :vc (:url "https://github.com/xtang/rexel-sidebar")
+  :bind (:map rexel-prefix-map
+              ("s" . rexel-sidebar-toggle)
+              ("!" . rexel-sidebar-next-attention)))
+#+end_src
+
+On Emacs 28/29, clone the repository and add it to =load-path=.
+
+* Key bindings
+
+In =*Rex*= (=rexel-sidebar-mode=):
+
+| Key     | Command                            | Action                                          |
+|---------+------------------------------------+-------------------------------------------------|
+| =n= / =p= | =rexel-sidebar-next= / =previous=      | Move to next / previous item                    |
+| =RET=     | =rexel-sidebar-activate=             | Connect host, fold/unfold, or open block        |
+| =TAB=     | =rexel-sidebar-toggle-collapse=      | Fold / unfold host or session at point          |
+| =S-TAB=   | =rexel-sidebar-toggle-collapse-all=  | Fold / unfold all sessions                      |
+| =a=       | =rexel-sidebar-attach=               | Attach to session at point                      |
+| ===       | =rexel-sidebar-sync-layout=          | Attach and rebuild frame from session's layout  |
+| =d=       | =rexel-sidebar-detach=               | Detach from session at point                    |
+| =c=       | =rexel-sidebar-new-tab=              | Open a new terminal tab in session at point     |
+| =N=       | =rexel-sidebar-new-session=          | Create a session on host (=C-u N= asks a label)   |
+| =$=       | =rexel-sidebar-rename-session=       | Rename session at point                         |
+| =m=       | =rexel-sidebar-move-tab=             | Move block's tab to another session             |
+| =x=       | =rexel-sidebar-close-block=          | Close terminal block at point                   |
+| =K=       | =rexel-sidebar-destroy-session=      | Destroy session at point (asks first)           |
+| =D=       | =rexel-sidebar-disconnect=           | Disconnect from server at point                 |
+| =!=       | =rexel-sidebar-next-attention=       | Jump to next block needing attention            |
+| =g=       | =revert-buffer=                      | Refresh known hosts and sessions                |
+| =q=       | =quit-window=                        | Close the sidebar window                        |
+
+* Customization
+
+| Option                                 | Default       | Meaning                                                                    |
+|----------------------------------------+---------------+----------------------------------------------------------------------------|
+| =rexel-sidebar-buffer-name=              | ="*Rex*"=       | Name of the sidebar buffer                                                 |
+| =rexel-sidebar-side=                     | =left=          | Frame side for the default side window (=left=, =right=, =top=, =bottom=)        |
+| =rexel-sidebar-width=                    | =32=            | Width (or height for top/bottom) of the default side window                |
+| =rexel-sidebar-display-action=           | =nil=           | =nil= for managed side window, =default= for =display-buffer-alist=, or action |
+| =rexel-sidebar-block-display-action=     | other window  | =display-buffer= action used when opening a block from the sidebar           |
+| =rexel-sidebar-auto-connect=             | =local=         | Hosts connected automatically on revert (=local=, =all=, =nil=, or list)       |
+| =rexel-sidebar-show-collapsed-status=    | =t=             | Roll up block program statuses onto collapsed session headers              |
+| =rexel-sidebar-highlight-active-block=   | =t=             | Highlight the currently focused Rex block in the sidebar                   |
+| =rexel-sidebar-disconnect-on-kill=       | =nil=           | Disconnect unattached servers when =*Rex*= is killed                         |
+| =rexel-sidebar-icon-function=            | =nil=           | Optional =(lambda (kind item) ...)= returning an icon prefix string          |
+| =rexel-sidebar-block-label-function=     | =nil=           | Optional =(lambda (block proc live) ...)= returning a custom block label     |
+
+** Using =display-buffer-alist= directly
+
+Set =rexel-sidebar-display-action= to =default= if you prefer to manage
+window placement entirely through =display-buffer-alist=:
+
+#+begin_src emacs-lisp
+(setopt rexel-sidebar-display-action 'default)
+(add-to-list 'display-buffer-alist
+             '("\\`\\*Rex\\*\\'"
+               (display-buffer-in-side-window)
+               (side . left)
+               (window-width . 34)
+               (dedicated . t)
+               (window-parameters . ((no-delete-other-windows . t)))))
+#+end_src
+
+** Adding icons (e.g. with =nerd-icons=)
+
+#+begin_src emacs-lisp
+(setopt rexel-sidebar-icon-function
+        (lambda (kind props)
+          (pcase kind
+            ('host (concat (nerd-icons-codicon "nf-cod-server") " "))
+            ('session (concat (nerd-icons-codicon
+                               (if (plist-get props :collapsed)
+                                   "nf-cod-chevron_right"
+                                 "nf-cod-chevron_down"))
+                              " "))
+            ('block (concat (nerd-icons-codicon "nf-cod-terminal") " ")))))
+#+end_src
+
+* Development
+
+#+begin_src sh
+make byte-compile test checkdoc internals
+#+end_src
+
+Pass =REXEL_DIR=/path/to/rexel= and =GHOSTEL_DIR=/path/to/ghostel= to test
+against local checkouts instead of =~/.cache=.
+
+* License
+
+GPL-3.0-or-later.  See [[file:LICENSE][LICENSE]].
