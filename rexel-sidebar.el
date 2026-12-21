@@ -1708,8 +1708,17 @@ once more restores that layout."
   nil)
 
 (defun rexel-sidebar--migrate-on-reload ()
-  "Migrate cached server records, keymap and hooks after a hot reload."
+  "Migrate cached server records, options, keymap and hooks after a hot reload."
   (rexel-sidebar--migrate-data)
+  (when (and (boundp 'rexel-sidebar-block-display-action)
+             (equal rexel-sidebar-block-display-action
+                    '(display-buffer-use-some-window
+                      (inhibit-same-window . t)))
+             (not (or (get 'rexel-sidebar-block-display-action 'saved-value)
+                      (get 'rexel-sidebar-block-display-action 'customized-value)
+                      (get 'rexel-sidebar-block-display-action 'theme-value))))
+    (setq rexel-sidebar-block-display-action
+          '(rexel-sidebar--display-in-main-window)))
   (when (boundp 'rexel-sidebar-mode-map)
     (dolist (binding `(("SPC" . ,#'rexel-sidebar-peek)
                        ("s"   . ,#'rexel-sidebar-split)

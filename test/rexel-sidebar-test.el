@@ -914,6 +914,37 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
         (should (hash-table-p (rexel-sidebar--server-seen-done upgraded)))
         (should (hash-table-p (rexel-sidebar--server-status-times upgraded)))))))
 
+(ert-deftest rexel-sidebar-test-migrate-legacy-block-display-action ()
+  "Hot-reloading upgrades the legacy block display action unless customized."
+  (rexel-sidebar-test--with-clean-state
+    (let ((legacy '(display-buffer-use-some-window (inhibit-same-window . t)))
+          (orig-saved (get 'rexel-sidebar-block-display-action 'saved-value))
+          (orig-custom (get 'rexel-sidebar-block-display-action 'customized-value))
+          (orig-theme (get 'rexel-sidebar-block-display-action 'theme-value)))
+      (unwind-protect
+          (progn
+            (put 'rexel-sidebar-block-display-action 'saved-value nil)
+            (put 'rexel-sidebar-block-display-action 'customized-value nil)
+            (put 'rexel-sidebar-block-display-action 'theme-value nil)
+            (let ((rexel-sidebar-block-display-action legacy))
+              (rexel-sidebar--migrate-on-reload)
+              (should (equal rexel-sidebar-block-display-action
+                             '(rexel-sidebar--display-in-main-window))))
+            ;; Respect explicit user customizations saved via Customize.
+            (put 'rexel-sidebar-block-display-action 'saved-value (list legacy))
+            (let ((rexel-sidebar-block-display-action legacy))
+              (rexel-sidebar--migrate-on-reload)
+              (should (equal rexel-sidebar-block-display-action legacy)))
+            ;; Never overwrite a different custom action.
+            (put 'rexel-sidebar-block-display-action 'saved-value nil)
+            (let ((rexel-sidebar-block-display-action '(display-buffer-same-window)))
+              (rexel-sidebar--migrate-on-reload)
+              (should (equal rexel-sidebar-block-display-action
+                             '(display-buffer-same-window)))))
+        (put 'rexel-sidebar-block-display-action 'saved-value orig-saved)
+        (put 'rexel-sidebar-block-display-action 'customized-value orig-custom)
+        (put 'rexel-sidebar-block-display-action 'theme-value orig-theme)))))
+
 (provide 'rexel-sidebar-test)
 
 ;;; rexel-sidebar-test.el ends here
