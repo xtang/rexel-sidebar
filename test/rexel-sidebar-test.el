@@ -28,6 +28,12 @@
          (rexel-sidebar-show-collapsed-status t)
          (rexel-sidebar-highlight-active-block t)
          (rexel-sidebar-disconnect-on-kill nil)
+         (rexel-sidebar-view 'hosts)
+         (rexel-sidebar-views nil)
+         (rexel-sidebar-attention-functions nil)
+         (rexel-sidebar-viewed-functions nil)
+         (rexel-sidebar-done-seen-functions nil)
+         (rexel-sidebar-session-filter-functions nil)
          (rexel-event-functions nil)
          (rexel-connection-functions nil)
          (ghostel-program-status-functions nil)
@@ -944,6 +950,248 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
         (put 'rexel-sidebar-block-display-action 'saved-value orig-saved)
         (put 'rexel-sidebar-block-display-action 'customized-value orig-custom)
         (put 'rexel-sidebar-block-display-action 'theme-value orig-theme)))))
+
+(ert-deftest rexel-sidebar-test-custom-views-and-external-blocks ()
+  "Custom views group known and external blocks, handle actions and fall back."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((rexel-sidebar--hosts '(nil "macmini" "offline-box"))
+           (data (rexel-sidebar--server-data nil))
+           (activated nil)
+           (viewed nil))
+      (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+      (puthash "sid-1"
+               (rexel-sidebar-test--make-view "work" '(("blk-local" "shell")))
+               (rexel-sidebar--server-views data))
+      (setq rexel-sidebar-viewed-functions
+            (list (lambda (h b) (push (cons h b) viewed))))
+      (setq rexel-sidebar-views
+            `((projects
+               :name "Projects"
+               :groups
+               ,(lambda (blocks)
+                  (list
+                   (list :id 'problem
+                         :label (propertize "backend offline" 'face 'error))
+                   (list :id "proj-a"
+                         :label "rex-hub"
+                         :annotation "  1 task"
+                         :items
+                         (list
+                          (append (car blocks) '(:suffix "  local"))
+                          (list :host "macmini"
+                                :sid "sid-remote"
+                                :bid "blk-remote"
+                                :label "Review a very long protocol specification title"
+                                :suffix "  macmini"
+                                :process '((foreground . ((name . "claude"))))
+                                :statuses '(("" . (:state done :app "claude")))
+                                :activate (lambda (action)
+                                            (push action activated))))))))))
+      (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+        (rexel-sidebar-mode))
+      (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
+                ((symbol-function 'rexel-block-buffer) (lambda (_b) nil))
+                ((symbol-function 'ghostel-status-label)
+                 (lambda (recs) (and recs " [done]"))))
+        (with-current-buffer rexel-sidebar-buffer-name
+          ;; Cycle from hosts -> projects.
+          (call-interactively #'rexel-sidebar-switch-view)
+          (should (eq rexel-sidebar-view 'projects))
+          (should (equal mode-name "Rex[Projects]"))
+          (let ((txt (buffer-string)))
+            ;; Empty-items group renders without chevron and preserves custom face.
+            (should (string-search "backend offline\n" txt))
+            (should-not (string-search "▾ backend offline" txt))
+            ;; Leading spaces in :annotation and :suffix are not doubled.
+            (should (string-search "rex-hub  1 task" txt))
+            (should-not (string-search "rex-hub    1 task" txt))
+            ;; Long label is truncated so trailing host suffix stays visible.
+            (should (string-search "…  macmini" txt))
+            ;; Missing :layer on external row must not show "(floating)".
+            (should-not (string-search "(floating)" txt))
+            ;; macmini is covered by external item, offline-box appears in footer.
+            (should-not (string-search "macmini  disconnected" txt))
+            (should (string-search "offline-box  disconnected" txt)))
+          ;; Activate, peek and split pass display-buffer ACTION to :activate.
+          (goto-char (point-min))
+          (search-forward "macmini")
+          (beginning-of-line)
+          (rexel-sidebar-activate)
+          (should (equal (car activated) rexel-sidebar-block-display-action))
+          (should (equal (car viewed) '("macmini" . "blk-remote")))
+          (rexel-sidebar-split)
+          (should (equal (car activated)
+                         (cons #'rexel-sidebar--display-in-split nil)))
+          (rexel-sidebar-peek)
+          (should (functionp (caar activated)))
+          ;; Destroy session is disabled in grouped views; external close fails.
+          (should-error (rexel-sidebar-destroy-session) :type 'user-error)
+          (should-error (rexel-sidebar-close-block) :type 'user-error)
+          ;; TAB on block collapses its group; S-TAB expands it back.
+          (rexel-sidebar-toggle-collapse)
+          (should-not (string-search "macmini" (buffer-string)))
+          (rexel-sidebar-toggle-collapse-all)
+          (should (string-search "macmini" (buffer-string)))
+          ;; Group heading rejects N and D.
+          (goto-char (point-min))
+          (should-error (rexel-sidebar-new-session) :type 'user-error)
+          (should-error (rexel-sidebar-disconnect) :type 'user-error)
+          ;; Provider error falls back to hosts without blanking the buffer.
+          (setq rexel-sidebar-views
+                `((projects :name "Broken"
+                            :groups ,(lambda (_blocks) (error "boom")))))
+          (rexel-sidebar--render)
+          (should (equal mode-name "Rex"))
+          (should (string-search "local" (buffer-string))))))))
+
+(ert-deftest rexel-sidebar-test-session-filter-and-refresh ()
+  "Session filter hooks omit matching sessions in hosts view without hiding host."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((rexel-sidebar--hosts '(nil))
+           (data (rexel-sidebar--server-data nil))
+           (seen-items nil))
+      (setf (rexel-sidebar--server-sessions data)
+            '(("sid-hub" . "rex-hub") ("sid-work" . "work")))
+      (setq rexel-sidebar-session-filter-functions
+            (list (lambda (item)
+                    (push item seen-items)
+                    (not (equal (plist-get item :sid) "sid-hub")))))
+      (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+        (rexel-sidebar-mode))
+      (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                ((symbol-function 'rexel-attached-p)
+                 (lambda (_h s) (equal s "sid-work")))
+                ((symbol-function 'rexel-block-buffer) (lambda (_b) nil)))
+        (rexel-sidebar--render)
+        (let ((txt (with-current-buffer rexel-sidebar-buffer-name
+                     (buffer-string))))
+          (should-not (string-search "rex-hub" txt))
+          (should (string-search "work" txt))
+          (should (seq-some (lambda (it)
+                              (and (equal (plist-get it :sid) "sid-hub")
+                                   (equal (plist-get it :label) "rex-hub")
+                                   (not (plist-get it :attached))))
+                            seen-items)))
+        ;; `rexel-sidebar-refresh' schedules the debounced render timer.
+        (setq rexel-sidebar--render-timer nil)
+        (rexel-sidebar-refresh)
+        (should (timerp rexel-sidebar--render-timer))))))
+
+(ert-deftest rexel-sidebar-test-done-seen-and-viewed-hooks ()
+  "Done-seen hook suppresses stale unread done; viewed hook fires even on error."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((rexel-sidebar--hosts '(nil))
+           (data (rexel-sidebar--server-data nil))
+           (hub-seen (make-hash-table :test #'equal))
+           (viewed nil))
+      (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+      (puthash "sid-1"
+               (rexel-sidebar-test--make-view
+                "work" '(("blk-done" "d") ("blk-err" "e")))
+               (rexel-sidebar--server-views data))
+      (puthash "blk-done" '(("" . (:state done)))
+               (rexel-sidebar--server-statuses data))
+      (puthash "blk-err" '(("" . (:state error)))
+               (rexel-sidebar--server-statuses data))
+      (puthash "blk-done" t hub-seen)
+      (setq rexel-sidebar-done-seen-functions
+            (list (lambda (_h bid) (gethash bid hub-seen))))
+      (setq rexel-sidebar-viewed-functions
+            (list (lambda (h bid) (push (cons h bid) viewed))))
+      (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                ((symbol-function 'rexel-block-buffer) (lambda (_b) nil))
+                ((symbol-function 'rexel-block-id) (lambda () nil))
+                ((symbol-function 'rexel-show-block) #'ignore))
+        ;; Hub says blk-done is already seen, so only blk-err needs attention.
+        (should (equal (rexel-sidebar--attention-blocks)
+                       '((nil "sid-1" "blk-err"))))
+        ;; Viewing blk-err fires viewed-functions even though mark-viewed is nil.
+        (rexel-sidebar-next-attention)
+        (should (equal viewed '((nil . "blk-err"))))
+        ;; When Hub marks blk-done unread again, it re-enters attention.
+        (remhash "blk-done" hub-seen)
+        (should (equal (rexel-sidebar--attention-blocks)
+                       '((nil "sid-1" "blk-err") (nil "sid-1" "blk-done"))))))))
+
+(ert-deftest rexel-sidebar-test-unified-attention-tasks-time-and-dedup ()
+  "External attention integrates tasks, refines times and respects tracked state."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((rexel-sidebar--hosts '(nil))
+           (data (rexel-sidebar--server-data nil))
+           (task-buf (generate-new-buffer " *test-task*"))
+           (origin (generate-new-buffer " *origin*"))
+           (visits nil)
+           (cur-buf origin))
+      (unwind-protect
+          (progn
+            (with-current-buffer task-buf
+              (setq-local rexel-sidebar-attention-id "task-1"))
+            (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+            (puthash "sid-1"
+                     (rexel-sidebar-test--make-view
+                      "work" '(("blk-blocked" "b")
+                               ("blk-done-1" "d1")
+                               ("blk-done-2" "d2")
+                               ("blk-clean" "c")))
+                     (rexel-sidebar--server-views data))
+            (puthash "blk-blocked" '(("" . (:state blocked)))
+                     (rexel-sidebar--server-statuses data))
+            (puthash "blk-done-1" '(("" . (:state done)))
+                     (rexel-sidebar--server-statuses data))
+            (puthash "blk-done-2" '(("" . (:state done)))
+                     (rexel-sidebar--server-statuses data))
+            ;; Sidebar thinks d1 is older (100 < 200), but Hub knows d2 is older (50).
+            (puthash "blk-done-1" '(done . 100.0)
+                     (rexel-sidebar--server-status-times data))
+            (puthash "blk-done-2" '(done . 200.0)
+                     (rexel-sidebar--server-status-times data))
+            (setq rexel-sidebar-attention-functions
+                  (list
+                   (lambda ()
+                     (list
+                      ;; Tracked block with no local attention: must NOT re-appear.
+                      (list :id "blk-clean" :kind 'done :time 10.0
+                            :label "ghost" :visit (lambda () (push "ghost" visits)))
+                      ;; Tracked block with Hub timestamp: refines ordering.
+                      (list :id "blk-done-2" :kind 'done :time 50.0
+                            :label "d2" :visit #'ignore)
+                      ;; Pending task: ranks between blocked (0) and error/done.
+                      (list :id "task-1" :kind 'task :time 80.0
+                            :label "Approve PR"
+                            :visit (lambda ()
+                                     (push "task-1" visits)
+                                     (setq cur-buf task-buf)
+                                     (set-buffer task-buf)))
+                      ;; Remote block on host not connected in rexel.
+                      (list :id "blk-remote" :kind 'error :time 70.0
+                            :label "remote err"
+                            :visit (lambda () (push "blk-remote" visits)))))))
+            (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                      ((symbol-function 'rexel-block-buffer) (lambda (_b) nil))
+                      ((symbol-function 'rexel-block-id)
+                       (lambda ()
+                         (and (eq cur-buf origin) nil)))
+                      ((symbol-function 'rexel-show-block)
+                       (lambda (_h _s bid &optional _act)
+                         (push bid visits)
+                         (setq rexel-sidebar--active-block bid))))
+              ;; Verify order: blocked -> task-1 -> blk-remote (error) -> blk-done-2 (50) -> blk-done-1 (100).
+              (should (equal (mapcar (lambda (it) (plist-get it :id))
+                                     (rexel-sidebar--attention-items))
+                             '("blk-blocked" "task-1" "blk-remote"
+                               "blk-done-2" "blk-done-1")))
+              ;; Step 1: blocked.
+              (with-current-buffer origin (rexel-sidebar-next-attention))
+              (should (equal (car visits) "blk-blocked"))
+              ;; Step 2: task-1 (switches to task-buf with attention-id set).
+              (rexel-sidebar-next-attention)
+              (should (equal (car visits) "task-1"))
+              ;; Step 3: from task-buf, attention-id keeps us in the SAME run -> blk-remote!
+              (with-current-buffer task-buf (rexel-sidebar-next-attention))
+              (should (equal (car visits) "blk-remote"))))
+        (kill-buffer task-buf)
+        (kill-buffer origin)))))
 
 (provide 'rexel-sidebar-test)
 

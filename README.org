@@ -78,7 +78,8 @@ In =*Rex*= (=rexel-sidebar-mode=):
 | =x=       | =rexel-sidebar-close-block=          | Close terminal block at point                   |
 | =K=       | =rexel-sidebar-destroy-session=      | Destroy session at point (asks first)           |
 | =D=       | =rexel-sidebar-disconnect=           | Disconnect from server at point                 |
-| =!=       | =rexel-sidebar-next-attention=       | Jump to next block needing attention            |
+| =!=       | =rexel-sidebar-next-attention=       | Jump to next item needing attention             |
+| =v=       | =rexel-sidebar-switch-view=          | Switch or cycle sidebar views (=C-u= to pick)    |
 | =g=       | =revert-buffer=                      | Refresh known hosts and sessions                |
 | =?=       | =rexel-sidebar-help=                 | Show key binding summary                        |
 | =q=       | =quit-window=                        | Close the sidebar window                        |
@@ -98,6 +99,25 @@ In =*Rex*= (=rexel-sidebar-mode=):
 | =rexel-sidebar-disconnect-on-kill=       | =nil=           | Disconnect unattached servers when =*Rex*= is killed                         |
 | =rexel-sidebar-icon-function=            | =nil=           | Optional =(lambda (kind item) ...)= returning an icon prefix string          |
 | =rexel-sidebar-block-label-function=     | =nil=           | Optional =(lambda (block proc live) ...)= returning a custom block label     |
+| =rexel-sidebar-view=                     | =hosts=         | Current sidebar view (=hosts= or an ID registered in =rexel-sidebar-views=)    |
+
+* Extension points
+
+External packages can extend =rexel-sidebar= without coupling it to any
+specific backend:
+
+- =rexel-sidebar-views=: register custom grouped views toggled with =v=
+  (=rexel-sidebar-switch-view=).  A view's =:groups= function receives known
+  blocks and returns group plists containing known or external block items.
+- =rexel-sidebar-attention-functions= and buffer-local
+  =rexel-sidebar-attention-id=: contribute external items (such as pending
+  tasks or remote blocks) into =rexel-sidebar-next-attention= (=!=).
+- =rexel-sidebar-viewed-functions= and =rexel-sidebar-done-seen-functions=:
+  synchronize read state bidirectionally with external state stores.
+- =rexel-sidebar-session-filter-functions=: omit specific sessions from the
+  default =hosts= view.
+- =rexel-sidebar-refresh=: request a debounced re-render when external state
+  changes.
 
 ** Using =display-buffer-alist= directly
 
