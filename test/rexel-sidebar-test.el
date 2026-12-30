@@ -1226,14 +1226,27 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
                       ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
                       ((symbol-function 'rexel-block-buffer) (lambda (_b) nil)))
               (with-current-buffer rexel-sidebar-buffer-name
-                ;; Hosts view uses base mode map only.
+                ;; Hosts view overlays hosts-only keys and omits custom view keys.
                 (rexel-sidebar--render)
                 (should (eq (key-binding (kbd "b")) 'undefined))
-                ;; Switch to custom view overlays :keymap without mutating base map.
+                (should (eq (key-binding (kbd "c")) #'rexel-sidebar-new-tab))
+                (should (eq (key-binding (kbd "N")) #'rexel-sidebar-new-session))
+                (should (eq (key-binding (kbd "K")) #'rexel-sidebar-destroy-session))
+                (rexel-sidebar-help)
+                (let ((help (with-current-buffer (help-buffer) (buffer-string))))
+                  (should (string-search "Hosts view keys" help))
+                  (should (string-search "Create a new terminal tab" help))
+                  (should-not (string-search "Projects view keys" help)))
+                ;; Switch to custom view overlays :keymap and hides hosts-only keys.
                 (rexel-sidebar-switch-view 'projects)
                 (should (eq (key-binding (kbd "b")) #'rexel-sidebar-test--bind-cmd))
                 (should (eq (key-binding (kbd "P d")) #'rexel-sidebar-test--del-cmd))
                 (should (eq (key-binding (kbd "n")) #'rexel-sidebar-next))
+                (should (eq (key-binding (kbd "x")) #'rexel-sidebar-close-block))
+                (should (eq (key-binding (kbd "c")) 'undefined))
+                (should (eq (key-binding (kbd "N")) 'undefined))
+                (should (eq (key-binding (kbd "a")) 'undefined))
+                (should (eq (key-binding (kbd "K")) 'undefined))
                 (should-not (lookup-key rexel-sidebar-mode-map (kbd "b")))
                 ;; Public `rexel-sidebar-item-at-point' returns plist or nil.
                 (goto-char (point-min))
@@ -1242,20 +1255,23 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
                 (should (equal (plist-get (rexel-sidebar-item-at-point) :bid) "blk-1"))
                 (goto-char (point-max))
                 (should-not (rexel-sidebar-item-at-point))
-                ;; Help includes view-specific keys with first docstring line.
+                ;; Help includes view-specific keys and omits hosts-only keys.
                 (rexel-sidebar-help)
                 (let ((help (with-current-buffer (help-buffer) (buffer-string))))
                   (should (string-search "Projects view keys" help))
+                  (should-not (string-search "Hosts view keys" help))
+                  (should-not (string-search "Create a new terminal tab" help))
                   (should (string-search "Bind terminal to a project." help))
                   (should-not (string-search "More details." help))
                   (should (string-search "P d" help))
                   (should (string-search "Delete project." help)))
-                ;; Fallback on error restores base map.
+                ;; Fallback on error restores hosts map.
                 (setq rexel-sidebar-views
                       `((projects :name "Broken" :keymap ,vmap
                                   :groups ,(lambda (_b) (error "boom")))))
                 (rexel-sidebar--render)
-                (should (eq (key-binding (kbd "b")) 'undefined)))))
+                (should (eq (key-binding (kbd "b")) 'undefined))
+                (should (eq (key-binding (kbd "c")) #'rexel-sidebar-new-tab)))))
         (fmakunbound 'rexel-sidebar-test--bind-cmd)
         (fmakunbound 'rexel-sidebar-test--del-cmd)))))
 

@@ -325,6 +325,7 @@ Keys are `:windows', `:buffer', `:visited' and `:offered'.")
   "Debounced timer for re-rendering the sidebar buffer.")
 
 (defvar rexel-sidebar-mode-map)
+(defvar rexel-sidebar-hosts-map)
 
 (defvar-local rexel-sidebar--rendered-view nil
   "The `(ID . PLIST)' custom view last rendered in this buffer, or nil.")
@@ -1359,7 +1360,8 @@ Preserves at least 6 columns for LABEL so narrow windows stay readable."
   "Insert the built-in hosts view into the current sidebar buffer."
   (setq mode-name "Rex"
         rexel-sidebar--rendered-view nil)
-  (use-local-map rexel-sidebar-mode-map)
+  (use-local-map (make-composed-keymap rexel-sidebar-hosts-map
+                                       rexel-sidebar-mode-map))
   (if (null rexel-sidebar--hosts)
       (insert (propertize "No Rex servers found.  Press g to refresh.\n"
                           'face 'rexel-sidebar-muted-face))
@@ -2025,20 +2027,23 @@ once more restores that layout."
     (rexel-sidebar-toggle-collapse-all "Fold or unfold all sessions or groups")
     (rexel-sidebar-switch-view "Switch or cycle sidebar views (C-u to pick)")
     (rexel-sidebar-next-attention "Jump to next item needing attention")
-    (rexel-sidebar-attach "Attach to session")
+    (rexel-sidebar-close-block "Close terminal block")
+    (revert-buffer "Refresh hosts and sessions")
+    (rexel-sidebar-help "Show this help")
+    (quit-window "Close sidebar window"))
+  "Common commands listed by `rexel-sidebar-help' in display order.")
+
+(defconst rexel-sidebar--hosts-help-commands
+  '((rexel-sidebar-attach "Attach to session")
     (rexel-sidebar-sync-layout "Attach and rebuild frame from session layout")
     (rexel-sidebar-detach "Detach from session")
     (rexel-sidebar-new-tab "Create a new terminal tab in session")
     (rexel-sidebar-new-session "Create a new session on host (C-u for label)")
     (rexel-sidebar-rename-session "Rename session")
     (rexel-sidebar-move-tab "Move block's tab to another session")
-    (rexel-sidebar-close-block "Close terminal block")
     (rexel-sidebar-destroy-session "Destroy session")
-    (rexel-sidebar-disconnect "Disconnect from server")
-    (revert-buffer "Refresh hosts and sessions")
-    (rexel-sidebar-help "Show this help")
-    (quit-window "Close sidebar window"))
-  "Commands listed by `rexel-sidebar-help' in display order.")
+    (rexel-sidebar-disconnect "Disconnect from server"))
+  "Hosts-view commands listed by `rexel-sidebar-help' in display order.")
 
 (defun rexel-sidebar--keymap-entries (keymap &optional prefix)
   "Return `(KEY-DESC . CMD)' pairs from KEYMAP under optional PREFIX."
@@ -2067,6 +2072,17 @@ once more restores that layout."
         (car (split-string doc "\n"))
       (symbol-name cmd))))
 
+(defun rexel-sidebar--print-help-list (commands keymap)
+  "Print key descriptions from KEYMAP for COMMANDS in `rexel-sidebar-help'."
+  (pcase-dolist (`(,cmd ,desc) commands)
+    (when-let* ((keys (seq-remove
+                       (lambda (k) (and (> (length k) 0)
+                                        (mouse-event-p (aref k 0))))
+                       (where-is-internal cmd (list keymap)))))
+      (princ (format "  %-10s %s\n"
+                     (key-description (car keys))
+                     desc)))))
+
 (defun rexel-sidebar-help ()
   "Display a concise summary of `rexel-sidebar-mode' key bindings."
   (interactive)
@@ -2079,19 +2095,18 @@ once more restores that layout."
     (help-setup-xref (list #'rexel-sidebar-help) (called-interactively-p 'interactive))
     (with-help-window (help-buffer)
       (princ "Rex sidebar keys\n\n")
-      (pcase-dolist (`(,cmd ,desc) rexel-sidebar--help-commands)
-        (when-let* ((keys (seq-remove
-                           (lambda (k) (and (> (length k) 0)
-                                            (mouse-event-p (aref k 0))))
-                           (where-is-internal cmd (list rexel-sidebar-mode-map)))))
-          (princ (format "  %-10s %s\n"
-                         (key-description (car keys))
-                         desc))))
-      (when ventries
+      (rexel-sidebar--print-help-list
+       rexel-sidebar--help-commands rexel-sidebar-mode-map)
+      (cond
+       ((null view)
+        (princ "\nHosts view keys\n\n")
+        (rexel-sidebar--print-help-list
+         rexel-sidebar--hosts-help-commands rexel-sidebar-hosts-map))
+       (ventries
         (princ (format "\n%s view keys\n\n" vname))
         (pcase-dolist (`(,key . ,cmd) ventries)
           (princ (format "  %-10s %s\n"
-                         key (rexel-sidebar--command-summary cmd))))))))
+                         key (rexel-sidebar--command-summary cmd)))))))))
 
 
 ;;; Mode and entry points
@@ -2106,6 +2121,15 @@ once more restores that layout."
     (define-key map (kbd "TAB") #'rexel-sidebar-toggle-collapse)
     (define-key map (kbd "<backtab>") #'rexel-sidebar-toggle-collapse-all)
     (define-key map (kbd "S-TAB") #'rexel-sidebar-toggle-collapse-all)
+    (define-key map (kbd "x") #'rexel-sidebar-close-block)
+    (define-key map (kbd "!") #'rexel-sidebar-next-attention)
+    (define-key map (kbd "v") #'rexel-sidebar-switch-view)
+    (define-key map (kbd "?") #'rexel-sidebar-help)
+    map)
+  "Base keymap for `rexel-sidebar-mode', active in all views.")
+
+(defvar rexel-sidebar-hosts-map
+  (let ((map (make-sparse-keymap)))
     (define-key map (kbd "=") #'rexel-sidebar-sync-layout)
     (define-key map (kbd "c") #'rexel-sidebar-new-tab)
     (define-key map (kbd "N") #'rexel-sidebar-new-session)
@@ -2113,14 +2137,10 @@ once more restores that layout."
     (define-key map (kbd "d") #'rexel-sidebar-detach)
     (define-key map (kbd "$") #'rexel-sidebar-rename-session)
     (define-key map (kbd "m") #'rexel-sidebar-move-tab)
-    (define-key map (kbd "x") #'rexel-sidebar-close-block)
     (define-key map (kbd "K") #'rexel-sidebar-destroy-session)
     (define-key map (kbd "D") #'rexel-sidebar-disconnect)
-    (define-key map (kbd "!") #'rexel-sidebar-next-attention)
-    (define-key map (kbd "v") #'rexel-sidebar-switch-view)
-    (define-key map (kbd "?") #'rexel-sidebar-help)
     map)
-  "Keymap for `rexel-sidebar-mode'.")
+  "Keymap overlaid on `rexel-sidebar-mode-map' in the `hosts' view.")
 
 (defun rexel-sidebar--host-attached-p (host)
   "Return non-nil if Emacs is attached to any session on HOST."
@@ -2174,6 +2194,8 @@ once more restores that layout."
   (setq-local truncate-lines t
               cursor-in-non-selected-windows nil
               revert-buffer-function #'rexel-sidebar--revert)
+  (use-local-map (make-composed-keymap rexel-sidebar-hosts-map
+                                       rexel-sidebar-mode-map))
   (add-hook 'after-change-major-mode-hook #'rexel-sidebar--quiet-display 90 t)
   (rexel-sidebar--quiet-display)
   (add-hook 'kill-buffer-hook #'rexel-sidebar--cleanup nil t)
@@ -2263,7 +2285,20 @@ once more restores that layout."
                        ("v"   . ,#'rexel-sidebar-switch-view)
                        ("?"   . ,#'rexel-sidebar-help)))
       (unless (lookup-key rexel-sidebar-mode-map (kbd (car binding)))
-        (define-key rexel-sidebar-mode-map (kbd (car binding)) (cdr binding)))))
+        (define-key rexel-sidebar-mode-map (kbd (car binding)) (cdr binding))))
+    ;; Move host/session-only defaults out of the base map on hot reload.
+    (dolist (binding `(("=" . ,#'rexel-sidebar-sync-layout)
+                       ("c" . ,#'rexel-sidebar-new-tab)
+                       ("N" . ,#'rexel-sidebar-new-session)
+                       ("a" . ,#'rexel-sidebar-attach)
+                       ("d" . ,#'rexel-sidebar-detach)
+                       ("$" . ,#'rexel-sidebar-rename-session)
+                       ("m" . ,#'rexel-sidebar-move-tab)
+                       ("K" . ,#'rexel-sidebar-destroy-session)
+                       ("D" . ,#'rexel-sidebar-disconnect)))
+      (when (eq (lookup-key rexel-sidebar-mode-map (kbd (car binding)))
+                (cdr binding))
+        (define-key rexel-sidebar-mode-map (kbd (car binding)) nil))))
   (when (get-buffer rexel-sidebar-buffer-name)
     (remove-hook 'ghostel-program-status-functions
                  #'rexel-sidebar--schedule-render)
