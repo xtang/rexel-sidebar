@@ -163,7 +163,8 @@ registered, rendering falls back to `hosts'."
   "Alist of `(ID . PLIST)' describing alternative sidebar views.
 Each PLIST must contain `:name' (a display string) and `:groups' (a
 function called with a list of known block plists and returning a list
-of group plists).
+of group plists), and may contain `:keymap' (a keymap overlaid on
+`rexel-sidebar-mode-map' while the view is rendered).
 
 The `:groups' function is called on every render; it must only read
 in-memory state and must not perform I/O or call `rexel-sidebar-refresh'.
@@ -322,6 +323,11 @@ Keys are `:windows', `:buffer', `:visited' and `:offered'.")
 
 (defvar rexel-sidebar--render-timer nil
   "Debounced timer for re-rendering the sidebar buffer.")
+
+(defvar rexel-sidebar-mode-map)
+
+(defvar-local rexel-sidebar--rendered-view nil
+  "The `(ID . PLIST)' custom view last rendered in this buffer, or nil.")
 
 
 ;;; Helpers
@@ -1351,7 +1357,9 @@ Preserves at least 6 columns for LABEL so narrow windows stay readable."
 
 (defun rexel-sidebar--render-hosts ()
   "Insert the built-in hosts view into the current sidebar buffer."
-  (setq mode-name "Rex")
+  (setq mode-name "Rex"
+        rexel-sidebar--rendered-view nil)
+  (use-local-map rexel-sidebar-mode-map)
   (if (null rexel-sidebar--hosts)
       (insert (propertize "No Rex servers found.  Press g to refresh.\n"
                           'face 'rexel-sidebar-muted-face))
@@ -1363,7 +1371,12 @@ Preserves at least 6 columns for LABEL so narrow windows stay readable."
 
 (defun rexel-sidebar--render-custom-view (view-id spec groups)
   "Insert GROUPS for custom view VIEW-ID described by SPEC."
-  (setq mode-name (format "Rex[%s]" (or (plist-get spec :name) view-id)))
+  (setq mode-name (format "Rex[%s]" (or (plist-get spec :name) view-id))
+        rexel-sidebar--rendered-view (cons view-id spec))
+  (let ((vmap (plist-get spec :keymap)))
+    (use-local-map (if (keymapp vmap)
+                       (make-composed-keymap vmap rexel-sidebar-mode-map)
+                     rexel-sidebar-mode-map)))
   (let ((covered nil)
         (first t))
     (dolist (group groups)
@@ -1461,10 +1474,14 @@ Preserves at least 6 columns for LABEL so narrow windows stay readable."
 
 ;;; Commands
 
+(defun rexel-sidebar-item-at-point ()
+  "Return the sidebar item plist at point, or nil if none."
+  (or (get-text-property (point) 'rexel-sidebar-item)
+      (get-text-property (line-beginning-position) 'rexel-sidebar-item)))
+
 (defun rexel-sidebar--item-at-point ()
   "Return the `rexel-sidebar-item' plist at point, or signal a user error."
-  (or (get-text-property (point) 'rexel-sidebar-item)
-      (get-text-property (line-beginning-position) 'rexel-sidebar-item)
+  (or (rexel-sidebar-item-at-point)
       (user-error "No Rex item at point")))
 
 (defun rexel-sidebar--require-connected (host)
@@ -2023,22 +2040,58 @@ once more restores that layout."
     (quit-window "Close sidebar window"))
   "Commands listed by `rexel-sidebar-help' in display order.")
 
-(defvar rexel-sidebar-mode-map)
+(defun rexel-sidebar--keymap-entries (keymap &optional prefix)
+  "Return `(KEY-DESC . CMD)' pairs from KEYMAP under optional PREFIX."
+  (let (entries)
+    (map-keymap
+     (lambda (event def)
+       (unless (mouse-event-p event)
+         (let ((seq (vconcat prefix (vector event))))
+           (cond
+            ((keymapp def)
+             (dolist (sub (rexel-sidebar--keymap-entries def seq))
+               (push sub entries)))
+            ((and (symbolp def) (boundp def) (keymapp (symbol-value def)))
+             (dolist (sub (rexel-sidebar--keymap-entries
+                           (symbol-value def) seq))
+               (push sub entries)))
+            ((and (symbolp def) (fboundp def) (commandp def))
+             (push (cons (key-description seq) def) entries))))))
+     keymap)
+    (sort entries (lambda (a b) (string< (car a) (car b))))))
+
+(defun rexel-sidebar--command-summary (cmd)
+  "Return the first line of CMD's docstring, or its symbol name."
+  (let ((doc (documentation cmd t)))
+    (if (and (stringp doc) (not (string-empty-p doc)))
+        (car (split-string doc "\n"))
+      (symbol-name cmd))))
 
 (defun rexel-sidebar-help ()
   "Display a concise summary of `rexel-sidebar-mode' key bindings."
   (interactive)
-  (help-setup-xref (list #'rexel-sidebar-help) (called-interactively-p 'interactive))
-  (with-help-window (help-buffer)
-    (princ "Rex sidebar keys\n\n")
-    (pcase-dolist (`(,cmd ,desc) rexel-sidebar--help-commands)
-      (when-let* ((keys (seq-remove
-                         (lambda (k) (and (> (length k) 0)
-                                          (mouse-event-p (aref k 0))))
-                         (where-is-internal cmd (list rexel-sidebar-mode-map)))))
-        (princ (format "  %-10s %s\n"
-                       (key-description (car keys))
-                       desc))))))
+  (let* ((view rexel-sidebar--rendered-view)
+         (vmap (and view (plist-get (cdr view) :keymap)))
+         (vname (and view (or (plist-get (cdr view) :name)
+                              (symbol-name (car view)))))
+         (ventries (and (keymapp vmap)
+                        (rexel-sidebar--keymap-entries vmap))))
+    (help-setup-xref (list #'rexel-sidebar-help) (called-interactively-p 'interactive))
+    (with-help-window (help-buffer)
+      (princ "Rex sidebar keys\n\n")
+      (pcase-dolist (`(,cmd ,desc) rexel-sidebar--help-commands)
+        (when-let* ((keys (seq-remove
+                           (lambda (k) (and (> (length k) 0)
+                                            (mouse-event-p (aref k 0))))
+                           (where-is-internal cmd (list rexel-sidebar-mode-map)))))
+          (princ (format "  %-10s %s\n"
+                         (key-description (car keys))
+                         desc))))
+      (when ventries
+        (princ (format "\n%s view keys\n\n" vname))
+        (pcase-dolist (`(,key . ,cmd) ventries)
+          (princ (format "  %-10s %s\n"
+                         key (rexel-sidebar--command-summary cmd))))))))
 
 
 ;;; Mode and entry points

@@ -1193,6 +1193,72 @@ Each element of BLOCKS is (BID BLABEL) or (BID BLABEL TAB-ID TAB-LABEL)."
         (kill-buffer task-buf)
         (kill-buffer origin)))))
 
+(ert-deftest rexel-sidebar-test-view-keymap-help-and-item-at-point ()
+  "Custom view :keymap overlays local map, populates help and restores on fallback."
+  (rexel-sidebar-test--with-clean-state
+    (let* ((rexel-sidebar--hosts '(nil))
+           (data (rexel-sidebar--server-data nil))
+           (vmap (make-sparse-keymap))
+           (pmap (make-sparse-keymap)))
+      (setf (rexel-sidebar--server-sessions data) '(("sid-1" . "work")))
+      (puthash "sid-1"
+               (rexel-sidebar-test--make-view "work" '(("blk-1" "shell")))
+               (rexel-sidebar--server-views data))
+      (fset 'rexel-sidebar-test--bind-cmd
+            (lambda () "Bind terminal to a project.\nMore details." (interactive)))
+      (fset 'rexel-sidebar-test--del-cmd
+            (lambda () "Delete project." (interactive)))
+      (unwind-protect
+          (progn
+            (define-key pmap (kbd "d") #'rexel-sidebar-test--del-cmd)
+            (define-key vmap (kbd "b") #'rexel-sidebar-test--bind-cmd)
+            (define-key vmap (kbd "P") pmap)
+            (setq rexel-sidebar-views
+                  `((projects
+                     :name "Projects"
+                     :keymap ,vmap
+                     :groups ,(lambda (blocks)
+                                (list (list :id "p1" :label "demo"
+                                            :items blocks))))))
+            (with-current-buffer (get-buffer-create rexel-sidebar-buffer-name)
+              (rexel-sidebar-mode))
+            (cl-letf (((symbol-function 'rexel-connected-hosts) (lambda () '(nil)))
+                      ((symbol-function 'rexel-attached-p) (lambda (_h _s) t))
+                      ((symbol-function 'rexel-block-buffer) (lambda (_b) nil)))
+              (with-current-buffer rexel-sidebar-buffer-name
+                ;; Hosts view uses base mode map only.
+                (rexel-sidebar--render)
+                (should (eq (key-binding (kbd "b")) 'undefined))
+                ;; Switch to custom view overlays :keymap without mutating base map.
+                (rexel-sidebar-switch-view 'projects)
+                (should (eq (key-binding (kbd "b")) #'rexel-sidebar-test--bind-cmd))
+                (should (eq (key-binding (kbd "P d")) #'rexel-sidebar-test--del-cmd))
+                (should (eq (key-binding (kbd "n")) #'rexel-sidebar-next))
+                (should-not (lookup-key rexel-sidebar-mode-map (kbd "b")))
+                ;; Public `rexel-sidebar-item-at-point' returns plist or nil.
+                (goto-char (point-min))
+                (should (eq (plist-get (rexel-sidebar-item-at-point) :type) 'group))
+                (forward-line 1)
+                (should (equal (plist-get (rexel-sidebar-item-at-point) :bid) "blk-1"))
+                (goto-char (point-max))
+                (should-not (rexel-sidebar-item-at-point))
+                ;; Help includes view-specific keys with first docstring line.
+                (rexel-sidebar-help)
+                (let ((help (with-current-buffer (help-buffer) (buffer-string))))
+                  (should (string-search "Projects view keys" help))
+                  (should (string-search "Bind terminal to a project." help))
+                  (should-not (string-search "More details." help))
+                  (should (string-search "P d" help))
+                  (should (string-search "Delete project." help)))
+                ;; Fallback on error restores base map.
+                (setq rexel-sidebar-views
+                      `((projects :name "Broken" :keymap ,vmap
+                                  :groups ,(lambda (_b) (error "boom")))))
+                (rexel-sidebar--render)
+                (should (eq (key-binding (kbd "b")) 'undefined)))))
+        (fmakunbound 'rexel-sidebar-test--bind-cmd)
+        (fmakunbound 'rexel-sidebar-test--del-cmd)))))
+
 (provide 'rexel-sidebar-test)
 
 ;;; rexel-sidebar-test.el ends here

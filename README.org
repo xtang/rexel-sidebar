@@ -108,7 +108,10 @@ specific backend:
 
 - =rexel-sidebar-views=: register custom grouped views toggled with =v=
   (=rexel-sidebar-switch-view=).  A view's =:groups= function receives known
-  blocks and returns group plists containing known or external block items.
+  blocks and returns group plists containing known or external block items;
+  an optional =:keymap= overlays view-specific bindings and appears in =?=.
+- =rexel-sidebar-item-at-point=: public read-only accessor for the item
+  plist on the current sidebar line (or =nil=).
 - =rexel-sidebar-attention-functions= and buffer-local
   =rexel-sidebar-attention-id=: contribute external items (such as pending
   tasks or remote blocks) into =rexel-sidebar-next-attention= (=!=).
